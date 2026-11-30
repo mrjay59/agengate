@@ -279,11 +279,41 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, AppError> {
+    // Stabilize session across turns: prefer explicit body.session_id, then common session headers.
+    if request.session_id.as_deref().unwrap_or("").trim().is_empty() {
+        let header_sid = headers
+            .get("x-session-id")
+            .or_else(|| headers.get("x-agentgate-session-id"))
+            .or_else(|| headers.get("x-conversation-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let user_sid = request.user.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("user:{}", s));
+        if let Some(sid) = header_sid.or(user_sid) {
+            request.session_id = Some(sid);
+        } else {
+            // Fallback: derive a stable session key from conversation shape so multi-turn
+            // clients that don't send session_id still reuse the same CLI session.
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            request.model.hash(&mut h);
+            // Hash first stable user message as conversation anchor.
+            if let Some(first_user) = request.messages.iter().find(|m| matches!(m.role, crate::types::MessageRole::User)) {
+                if let Some(c) = &first_user.content { c.hash(&mut h); }
+            }
+            // Hash message count bucket to avoid over-colliding identical single-turn prompts too aggressively? No - keep stable.
+            let sid = format!("auto:{:016x}", h.finish());
+            request.session_id = Some(sid);
+        }
+    }
+    let response_session_id = request.session_id.clone();
     info!(
-        "Request received: model={}, stream={:?}, messages={}",
+        "Request received: model={}, stream={:?}, messages={}, session_id={}",
         request.model,
         request.stream,
-        request.messages.len()
+        request.messages.len(),
+        request.session_id.as_deref().unwrap_or("-")
     );
 
     // FIX-QUOTA-ACCOUNTING: capture raw request size before any mutation and
@@ -291,6 +321,8 @@ async fn chat_completions(
     // bypassed in unit tests).
     let content_in_bytes = serde_json::to_string(&request)
         .map(|s| s.len() as u64).unwrap_or(0);
+    // Capture original requested model for observability header comparison
+    let requested_model = request.model.clone();
     let mut key_identity = crate::keystore::identity_from_headers(&headers);
     if key_identity.is_none() {
         if let Some(store) = crate::keystore::keystore() {
@@ -497,7 +529,7 @@ async fn chat_completions(
             // explicit error chunk followed by `[DONE]`.
             //
             //  - before the first event: `defaults.first_token_timeout_secs`
-            //    (agentgate.toml, default 120 s so cold CPU model loads fit)
+            //    (agentgate.toml, default 300 s so cold CPU model loads fit)
             //  - after the first event: max silence, default 120 s
             //    (`defaults.stream_idle_timeout_secs`, env AGENTGATE_STREAM_IDLE_TIMEOUT_SECS overrides)
             let first_token_timeout = registry_clone.first_token_timeout;
@@ -679,6 +711,11 @@ async fn chat_completions(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-cache"),
         );
+        if let Some(sid) = response_session_id.as_deref() {
+            if let Ok(v) = HeaderValue::from_str(sid) {
+                res.headers_mut().insert(axum::http::header::HeaderName::from_static("x-agentgate-session-id"), v);
+            }
+        }
         res.headers_mut().insert(
             axum::http::header::HeaderName::from_static("x-accel-buffering"),
             HeaderValue::from_static("no"),
@@ -741,6 +778,8 @@ async fn chat_completions(
                 return Err(AppError::Timeout);
             }
         };
+        // Capture routed model BEFORE response is moved
+        let routed_model = response.model.clone();
         let upstream_usage = response.usage.clone().unwrap_or_default();
         let value = apply_non_stream_format(response, format, &reasoning_cfg);
         // FIX-QUOTA-ACCOUNTING: upstream usage wins; fall back to a chars/4
@@ -769,6 +808,18 @@ async fn chat_completions(
             axum::http::header::HeaderName::from_static("x-agentgate-mode"),
             HeaderValue::from_static(mode),
         );
+        // FIX-OBSERVABILITY: surface the actually-used model after reroute/fallback
+        if routed_model != requested_model {
+            res.headers_mut().insert(
+                axum::http::header::HeaderName::from_static("x-agentgate-routed-model"),
+                HeaderValue::from_str(&routed_model).unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+            );
+        }
+        if let Some(sid) = response_session_id.as_deref() {
+            if let Ok(v) = HeaderValue::from_str(sid) {
+                res.headers_mut().insert(axum::http::header::HeaderName::from_static("x-agentgate-session-id"), v);
+            }
+        }
         if mode == "replay" {
             res.headers_mut().insert(
                 axum::http::header::HeaderName::from_static("x-agentgate-replay"),

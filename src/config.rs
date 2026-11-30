@@ -2,6 +2,7 @@ use crate::permission::{ClientToolsPolicy, NoToolsPolicy};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::fs;
+use dirs;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -291,8 +292,8 @@ pub struct IsolationConfig {
     pub disabled_builtins: Vec<String>,
     /// When true (default), skip verbose `permission` block in opencode.json for free models
     /// to avoid provider.free-limit errors (beam-free etc.). Keep `tools` block for safety.
-    #[serde(default)]
-      pub minimal_free_model: bool,
+    #[serde(default = "default_true")]
+    pub minimal_free_model: bool,
 }
 
 impl Default for IsolationConfig {
@@ -301,7 +302,7 @@ impl Default for IsolationConfig {
             mode: default_isolation_mode(),
             allowed_builtins: Vec::new(),
             disabled_builtins: Vec::new(),
-            minimal_free_model: false,
+            minimal_free_model: true,
         }
     }
 }
@@ -514,8 +515,8 @@ pub struct DefaultsConfig {
     pub stream_idle_timeout_secs: u64,
 }
 
-fn default_first_token_timeout() -> u64 { 120 }
-fn default_stream_idle_timeout() -> u64 { 120 }
+fn default_first_token_timeout() -> u64 { 300 }
+fn default_stream_idle_timeout() -> u64 { 300 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReasoningConfig {
@@ -803,7 +804,9 @@ pub async fn load_config() -> anyhow::Result<Config> {
     }
 }
 
-/// Find config file in order: CLI flag, ENV var, XDG home, APPDATA
+/// Find config file in order: CLI flag / ENV var (handled by caller), cwd,
+/// legacy `%APPDATA%\agentgate.toml`, XDG `~/.config/agentgate/agentgate.toml`,
+/// per-app `%APPDATA%\agentgate\agentgate.toml`, then cwd for creation.
 fn find_config_path() -> anyhow::Result<PathBuf> {
     // 1. Check current directory first
     let cwd_path = std::env::current_dir()?.join("agentgate.toml");
@@ -811,15 +814,36 @@ fn find_config_path() -> anyhow::Result<PathBuf> {
         return Ok(cwd_path);
     }
 
-    // 2. Try XDG config dir
+    // 2. Legacy Windows path. Existing deployments keep their live config here
+    //    (host 0.0.0.0 + api_keys). Must win over the XDG path below, otherwise a
+    //    rebuilt binary silently falls back to localhost defaults -> ECONNREFUSED.
     if let Some(config_dir) = dirs::config_dir() {
-        let path = config_dir.join("agentgate.toml");
+        let legacy = config_dir.join("agentgate.toml");
+        if legacy.exists() {
+            return Ok(legacy);
+        }
+    }
+
+    // 3. XDG config dir (Linux, macOS, often Windows as well)
+    //    Using XDG_CONFIG_HOME or ~/.config
+    if let Some(mut config_dir) = dirs::home_dir() {
+        config_dir.push(".config");
+        config_dir.push("agentgate");
+        config_dir.push("agentgate.toml");
+        if config_dir.exists() {
+            return Ok(config_dir);
+        }
+    }
+
+    // 4. Per-app config dir: AppData\Roaming\agentgate\agentgate.toml
+    if let Some(config_dir) = dirs::config_dir() {
+        let path = config_dir.join("agentgate").join("agentgate.toml");
         if path.exists() {
             return Ok(path);
         }
     }
 
-    // 3. Fallback to current directory (for creation)
+    // 5. Fallback to current directory for creation if none exist
     Ok(std::env::current_dir()?.join("agentgate.toml"))
 }
 
@@ -857,7 +881,7 @@ cors = false
 workdir = "."
 max_concurrency_per_provider = 2
 model_cache_ttl_secs = 900
-first_token_timeout_secs = 120
+first_token_timeout_secs = 300
 
 [bridge]
 # FIX-QUOTA-03: Reduce concurrent runs for free tier to prevent quota exhaustion.
@@ -885,7 +909,7 @@ allowed_builtins = []
 disabled_builtins = []
 # FIX-FREELIMIT-01: When true (default), skip verbose permission block in opencode.json
 # to avoid triggering provider.free-limit on free models (beam-free etc.)
-minimal_free_model = false
+minimal_free_model = true
 
 # MCP tool-hold truncation (bridge.rs execute_tool path).
 [bridge.limits]
@@ -981,7 +1005,7 @@ forward_tools = true
 forward_tool_choice = false
 forward_response_format = false
 forward_stream = true
-stream_idle_timeout_secs = 120
+stream_idle_timeout_secs = 300
 verify_tls = true
 quota_exhausted_statuses = [429]
 
@@ -1021,10 +1045,16 @@ quota_exhausted_statuses = [429]
 pub async fn write_default_config(force: bool) -> anyhow::Result<()> {
     let config_content = default_config_content();
 
-    let path = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("agentgate.toml");
+    // Use the new preferred path for writing
+    let mut path = dirs::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    path.push(".config");
+    path.push("agentgate");
     
+    // Ensure parent directories exist
+    fs::create_dir_all(&path).await?;
+    path.push("agentgate.toml");
+
     if path.exists() && !force {
         anyhow::bail!("Config file already exists at {}. Use --force to overwrite.", path.display());
     }

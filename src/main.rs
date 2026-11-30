@@ -92,6 +92,15 @@ enum Commands {
         #[arg(long, default_value_t = 8799)]
         port: u16,
     },
+    /// Manage free models and their quota state
+    #[command(subcommand)]
+    Modelfree(ModelfreeCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ModelfreeCommand {
+    /// Enable all quota-disabled free models
+    Enable,
 }
 
 /// Whether the config opts Ollama into CLI bridge mode.
@@ -333,6 +342,18 @@ async fn main() -> Result<()> {
                 Err(e) => tracing::error!(error = %e, "Server returned error"),
             }
             serve_result?;
+        }
+        Commands::Modelfree(ModelfreeCommand::Enable) => {
+            let registry = ServiceRegistry::with_config(
+                config.routing.clone(),
+                config.bridge.clone(),
+                config.reasoning.clone(),
+                config.defaults.clone(),
+                ollama_cli_enabled(&config),
+                config.limits.clone(),
+            );
+            registry.clear_free_model_quota_state().await?;
+            println!("Successfully re-enabled all free models.");
         }
         Commands::Models { provider } => {
             let mut registry = ServiceRegistry::with_config(

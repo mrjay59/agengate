@@ -51,7 +51,7 @@ cors = false
 workdir = "."
 max_concurrency_per_provider = 2
 model_cache_ttl_secs = 900
-first_token_timeout_secs = 120
+first_token_timeout_secs = 300
 
 # Provider configurations
 [[provider]]
@@ -62,7 +62,7 @@ models_cmd = ["models"]
 chat_cmd = ["run", "--model", "{model}", "--thinking", "--format", "json", "{prompt}"]
 strip_ansi = true
 enabled = true
-models = ["opencode/beam-free", "opencode/flint-40b-free", "opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"]
+models = ["opencode/beam-free", "opencode/deepseek-v4.1-flash-free", "opencode/flint-40b-free", "opencode/hy4-flash-free", "opencode/iceman-free", "opencode/mimo-v2.6-flash-free", "opencode/nemotron-3.5-lightning-free", "opencode/nemotron-3.5-super-vl-free", "opencode/seaglass-alpha-free", "opencode/tidepool-alpha-free"]
 transport = "stdio_shim"
 
 [[provider]]
@@ -170,7 +170,7 @@ allowed_builtins = []
 disabled_builtins = []
 # FIX-FREELIMIT-01: When true (default), skip verbose permission block in opencode.json
 # to avoid triggering provider.free-limit on free models (beam-free etc.)
-minimal_free_model = false
+minimal_free_model = true
 
 # MCP tool-hold truncation (bridge.rs execute_tool path).
 [bridge.limits]

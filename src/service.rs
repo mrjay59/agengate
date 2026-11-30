@@ -83,6 +83,18 @@ fn is_quota_error(e: &str) -> bool {
         || lower.contains("\"status\":429")
 }
 
+/// FIX-FAILOVER-UNAVAILABLE: detect upstream "model is unavailable" errors so
+/// the gateway can fail over to another free model instead of returning a
+/// terminal 502. These are availability errors, not account quota exhaustion,
+/// so the model must NOT be marked quota-disabled.
+fn is_unavailable_error(e: &str) -> bool {
+    let lower = e.to_lowercase();
+    lower.contains("model is unavailable")
+        || lower.contains("upstream request failed: model is unavailable")
+        || lower.contains("provider.invalid-request")
+        || lower.contains("server_error")
+}
+
 /// Transient opencode/bridge errors worth one retry when no meaningful output was emitted.
 ///
 /// FIX-TRANSPORT-CLASSIFY: delegate to the shared `transport` classifier so
@@ -182,10 +194,12 @@ pub struct QuotaDisabledModel {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QuotaState {
     #[serde(default)]
     pub disabled: HashMap<String, QuotaDisabledModel>,
+    #[serde(skip)]
+    pub quota_state_path: std::path::PathBuf,
 }
 
 impl QuotaState {
@@ -199,6 +213,24 @@ impl QuotaState {
         let expired: Vec<String> = self.disabled.iter().filter(|(_, v)| v.retry_after_unix <= now).map(|(k, _)| k.clone()).collect();
         for k in &expired { self.disabled.remove(k); }
         expired
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        if let Some(parent) = self.quota_state_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let s = serde_json::to_string_pretty(self)?;
+        std::fs::write(&self.quota_state_path, s)?;
+        Ok(())
+    }
+}
+
+impl Default for QuotaState {
+    fn default() -> Self {
+        Self {
+            disabled: HashMap::new(),
+            quota_state_path: std::path::PathBuf::new(),
+        }
     }
 }
 
@@ -347,7 +379,7 @@ impl ServiceRegistry {
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .filter(|v| *v > 0)
-                    .unwrap_or(if defaults.stream_idle_timeout_secs == 0 { 120 } else { defaults.stream_idle_timeout_secs })
+                    .unwrap_or(if defaults.stream_idle_timeout_secs == 0 { 300 } else { defaults.stream_idle_timeout_secs })
             ),
             request_timeout: Duration::from_secs(600),
             turn_timeout: Duration::from_secs(120),
@@ -379,19 +411,16 @@ impl ServiceRegistry {
     }
 
     fn load_quota_state(path: &std::path::Path) -> QuotaState {
-        std::fs::read_to_string(path)
+        let mut state: QuotaState = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<QuotaState>(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        state.quota_state_path = path.to_path_buf();
+        state
     }
 
     fn save_quota_state(&self, state: &QuotaState) {
-        if let Some(parent) = self.quota_state_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(s) = serde_json::to_string_pretty(state) {
-            let _ = std::fs::write(&self.quota_state_path, s);
-        }
+        let _ = state.save();
     }
 
     fn now_unix() -> u64 {
@@ -413,6 +442,13 @@ impl ServiceRegistry {
     pub async fn mark_model_quota_disabled(&self, provider_id: &str, model: &str, reason: &str) {
         let now = Self::now_unix();
         let key = Self::quota_model_key(provider_id, model);
+        // Don't quota-disable the 9router aggregator itself - it has internal failover.
+        // Disabling it blocks all free-model traffic for the full cooldown.
+        let ml = model.to_lowercase();
+        if ml.contains("9router/free-forever") || ml.contains("9router/free_forever") {
+            tracing::warn!(event="quota.model.skip_disable_aggregator", model=%model, reason=%reason, "Skipping quota-disable for 9router aggregator");
+            return;
+        }
         // FIX-QUOTA-WATCHER: cooldown runs from the LAST notification so repeated
         // free.limit hits keep the model disabled, while `disabled_at_unix`
         // preserves the very first notification for auditing.
@@ -445,6 +481,33 @@ impl ServiceRegistry {
             tracing::warn!(event="quota.model.disabled_first_seen", model=%model, provider_id=%provider_id, first_seen_unix=first_seen, retry_after_unix=retry_after, reason=%reason, source=%source, "Model disabled on first quota notification");
         }
         tracing::warn!(event="quota.model.disabled", model=%model, provider_id=%provider_id, retry_after_unix=retry_after, reason=%reason, "Model disabled due to quota exhaustion");
+    }
+
+    /// Clear quota-disabled state for all free models (*-free, free-forever).
+    /// Called by `agentgate modelfree enable` CLI command.
+    pub async fn clear_free_model_quota_state(&self) -> anyhow::Result<()> {
+        let mut quota_state = self.quota_state.write().await;
+        let initial_count = quota_state.disabled.len();
+        quota_state.disabled.retain(|k, entry| {
+            let key_lower = k.to_lowercase();
+            if key_lower.contains("free-forever") || key_lower.contains("-free") {
+                return false;
+            }
+            // Legacy free models (e.g. `opencode/big-pickle`) don't carry a
+            // `-free` suffix. Quota-disable is only ever applied to free-model
+            // failover candidates, so clear any opencode entry whose source is
+            // a quota notice — otherwise `modelfree enable` silently leaves
+            // these models disabled until the long cooldown expires.
+            let is_quota_entry = entry.provider_id == "opencode"
+                && (entry.source == "quota_exhausted" || entry.reason == "quota_exhausted");
+            !is_quota_entry
+        });
+        let cleared = initial_count - quota_state.disabled.len();
+        if cleared > 0 {
+            quota_state.save()?;
+            tracing::info!(event="modelfree.enable", cleared=cleared, "Cleared quota-disabled state for free models");
+        }
+        Ok(())
     }
 
     pub async fn is_model_quota_disabled(&self, provider_id: &str, model: &str) -> bool {
@@ -538,7 +601,8 @@ impl ServiceRegistry {
         let key = Self::quota_model_key(provider_id, requested_model);
         let disabled = { self.quota_state.read().await.is_disabled(&key, now) };
         let req_lower = requested_model.to_lowercase();
-        let is_free = req_lower.ends_with("-free") || req_lower == "free";
+        let is_9router_fallback = req_lower.contains("9router/free-forever") || req_lower.contains("9router/free_forever");
+        let is_free = req_lower.ends_with("-free") || req_lower == "free" || is_9router_fallback;
         if !disabled && !is_free {
             return requested_model.to_string();
         }
@@ -552,13 +616,29 @@ impl ServiceRegistry {
                     return m;
                 }
             }
-            return crate::gateway::lb::fallback_selection(
+            // Pool exhausted: try fallback, but if fallback is also disabled pick any healthy free model.
+            let fallback = crate::gateway::lb::fallback_selection(
                 crate::gateway::DEFAULT_FREE_POOL,
                 requested_model,
                 "pool_exhausted",
             )
             .await
             .model;
+            let fb_disabled = self.is_model_quota_disabled(provider_id, &fallback).await;
+            if !fb_disabled {
+                return fallback;
+            }
+            // Last resort: scan all free candidates ignoring already-disabled filter, pick first non-disabled.
+            let candidates = self.free_model_candidates(provider_id).await;
+            let now2 = Self::now_unix();
+            let st = self.quota_state.read().await;
+            for c in candidates {
+                if !st.is_disabled(&c.key(), now2) && Self::quota_model_key(provider_id, &c.model) != key {
+                    return c.model;
+                }
+            }
+            drop(st);
+            return fallback;
         }
         requested_model.to_string()
     }
@@ -570,27 +650,53 @@ impl ServiceRegistry {
             // FIX-QUOTA-WATCHER: default 12h (was 5 min). A disabled model is
             // only reconsidered on this schedule; no quota is burned probing
             // unless `probe_on_recheck` is explicitly enabled elsewhere.
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+            let mut recheck_interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+            // FIX-MODELFREE-RELOAD: `agentgate modelfree enable` writes
+            // quota_state.json from a separate process. Watch its mtime on a
+            // short interval so the change takes effect without a restart.
+            let mut reload_interval = tokio::time::interval(Duration::from_secs(5));
+            recheck_interval.tick().await; // consume the immediate first tick
+            reload_interval.tick().await;
+            let mut last_mtime = std::fs::metadata(&this.quota_state_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             tracing::info!(event="quota.watcher.started", interval_secs=interval_secs, "Quota watcher started");
             loop {
-                interval.tick().await;
-                let now = Self::now_unix();
-                let mut st = this.quota_state.write().await;
-                let mut due: Vec<(String, u64, u32)> = Vec::new();
-                for (k, e) in st.disabled.iter_mut() {
-                    if e.retry_after_unix <= now {
-                        e.recheck_count = e.recheck_count.saturating_add(1);
-                        due.push((k.clone(), e.disabled_at_unix, e.recheck_count));
+                tokio::select! {
+                    _ = reload_interval.tick() => {
+                        let mtime = std::fs::metadata(&this.quota_state_path)
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        if mtime == last_mtime {
+                            continue;
+                        }
+                        last_mtime = mtime;
+                        let reloaded = Self::load_quota_state(&this.quota_state_path);
+                        let mut st = this.quota_state.write().await;
+                        let count = reloaded.disabled.len();
+                        *st = reloaded;
+                        tracing::info!(event="quota.state.reloaded", models=count, "Reloaded quota state after external change (modelfree enable)");
                     }
-                }
-                for (k, first_seen, rechecks) in &due {
-                    tracing::info!(event="quota.model.recheck", model=%k, first_seen_unix=first_seen, recheck_count=rechecks, "Re-checking quota-disabled model");
-                }
-                let expired = st.remove_expired(now);
-                if !expired.is_empty() {
-                    this.save_quota_state(&st);
-                    for m in expired {
-                        tracing::info!(event="quota.model.reenabled", model=%m, "Quota-disabled model re-enabled after cooldown");
+                    _ = recheck_interval.tick() => {
+                        let now = Self::now_unix();
+                        let mut st = this.quota_state.write().await;
+                        let mut due: Vec<(String, u64, u32)> = Vec::new();
+                        for (k, e) in st.disabled.iter_mut() {
+                            if e.retry_after_unix <= now {
+                                e.recheck_count = e.recheck_count.saturating_add(1);
+                                due.push((k.clone(), e.disabled_at_unix, e.recheck_count));
+                            }
+                        }
+                        for (k, first_seen, rechecks) in &due {
+                            tracing::info!(event="quota.model.recheck", model=%k, first_seen_unix=first_seen, recheck_count=rechecks, "Re-checking quota-disabled model");
+                        }
+                        let expired = st.remove_expired(now);
+                        if !expired.is_empty() {
+                            this.save_quota_state(&st);
+                            for m in expired {
+                                tracing::info!(event="quota.model.reenabled", model=%m, "Quota-disabled model re-enabled after cooldown");
+                            }
+                        }
                     }
                 }
             }
@@ -1558,6 +1664,32 @@ impl ServiceRegistry {
             )
             .await;
             match call {
+                Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
+                    if is_unavailable_error(e) && !failed_over_to_9router && is_opencode_quota_failover_candidate(&provider_id, &model) =>
+                {
+                    failed_over_to_9router = true;
+                    let from_model = model.clone();
+                    // FIX-FAILOVER-UNAVAILABLE: do NOT mark quota-disabled — this is
+                    // an availability error, not account exhaustion. Briefly cool the
+                    // model down in the LB and try another free model.
+                    crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
+                    model = self
+                        .pick_available_free_model_for(&provider_id, request.session_id.as_deref(), "model_unavailable", Some(&from_model))
+                        .await
+                        .unwrap_or_else(|| "opencode/9router/free-forever".to_string());
+                    request.model = model.clone();
+                    request.agentgate_force_fresh_cli_session = true;
+                    if let Some(sid) = request.session_id.clone() {
+                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                    }
+                    tracing::warn!(
+                        provider_id = %provider_id,
+                        from_model = %from_model,
+                        to_model = %model,
+                        "upstream model unavailable; failing over to another free model"
+                    );
+                    continue;
+                }
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
                     if is_quota_error(e) && !failed_over_to_9router && is_opencode_quota_failover_candidate(&provider_id, &model) =>
                 {
@@ -2790,6 +2922,10 @@ impl ServiceRegistry {
                                         }
                                         RunEvent::Error { message, .. } => {
                                             if !had_output.load(Ordering::Relaxed) {
+                                                if can_failover && is_unavailable_error(message) {
+                                                    suppressed_retry_error = Some(message.clone());
+                                                    continue; // don't forward; let caller failover (unavailable)
+                                                }
                                                 if can_failover && is_quota_error(message) {
                                                     suppressed_retry_error = Some(message.clone());
                                                     continue; // don't forward; let caller failover
@@ -2944,6 +3080,61 @@ impl ServiceRegistry {
                             // FIX-RAM-LEAK: close the failed attempt session before failover.
                             if let Some(ref mut r) = returned_run {
                                 r.fail("quota_failover".to_string());
+                                bridge_for_park.runs().write().await.insert(r.id.clone(), r.clone());
+                            }
+                            run_for_park = returned_run;
+                            had_meaningful_output.store(false, Ordering::Relaxed);
+                            continue;
+                        }
+                        // FIX-FAILOVER-UNAVAILABLE: handle "model is unavailable" errors
+                        // without marking quota-disabled (availability != quota).
+                        let unavailable = is_unavailable_error(&err_str)
+                            && !failed_over_to_9router
+                            && !had_meaningful_output.load(Ordering::Relaxed)
+                            && is_opencode_quota_failover_candidate(&provider_id, &model);
+                        if unavailable {
+                            failed_over_to_9router = true;
+                            let from_model = model.clone();
+                            // Cool down briefly in LB, do NOT mark quota-disabled.
+                            crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                            let mut failover_candidates: Vec<crate::gateway::LbCandidate> = opencode_free_models.iter()
+                                .filter(|m| !m.eq_ignore_ascii_case(&from_model))
+                                .map(|m| crate::gateway::LbCandidate::new(m.clone(), provider_id.clone()))
+                                .collect();
+                            let mut eligible = Vec::new();
+                            {
+                                let st = quota_state_clone.read().await;
+                                for candidate in failover_candidates.drain(..) {
+                                    if !st.is_disabled(&candidate.key(), now) { eligible.push(candidate); }
+                                }
+                            }
+                            model = match crate::gateway::lb::select(
+                                crate::gateway::DEFAULT_FREE_POOL,
+                                &eligible,
+                                &from_model,
+                                "model_unavailable",
+                                req.session_id.as_deref(),
+                                None,
+                            ).await {
+                                Some(selection) => selection.model,
+                                None => crate::gateway::lb::fallback_selection(
+                                    crate::gateway::DEFAULT_FREE_POOL, &from_model, "pool_exhausted",
+                                ).await.model,
+                            };
+                            req.model = model.clone();
+                            req.agentgate_force_fresh_cli_session = true;
+                            if let Some(sid) = req.session_id.clone() {
+                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                            }
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                from_model = %from_model,
+                                to_model = %model,
+                                "upstream model unavailable on stream; failing over to another free model"
+                            );
+                            if let Some(ref mut r) = returned_run {
+                                r.fail("unavailable_failover".to_string());
                                 bridge_for_park.runs().write().await.insert(r.id.clone(), r.clone());
                             }
                             run_for_park = returned_run;

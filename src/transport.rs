@@ -141,6 +141,8 @@ pub fn classify_message(message: &str) -> TransportErrorClass {
         || s.contains("os error 232")
         || s.contains("pipe has been ended")
         || s.contains("pipe is being closed")
+        || s.contains("no stdin available")
+        || s.contains("stdin unavailable")
     {
         return TransportErrorClass::BrokenPipe;
     }

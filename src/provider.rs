@@ -1955,18 +1955,20 @@ impl CliProvider for BridgeCliProvider {
 
         if !user_message.trim().is_empty() {
             if let Err(e) = session.send_user_message(&user_message).await {
-                if is_pipe_broken(&e) {
-                    // Reused CLI child already exited: its stdin pipe is dead.
+                let msg = e.to_string();
+                if is_pipe_broken(&e) || msg.contains("No stdin available") || msg.contains("stdin unavailable") {
+                    // Reused CLI child already exited or stdin was consumed (opencode run EOF).
                     // Drop the cache entry so the caller's transient retry spawns
-                    // a fresh child instead of echoing the raw OS error.
+                    // a fresh child instead of surfacing a raw stdin error.
                     tracing::warn!(
                         target: "agentgate.provider",
                         provider_id = %self.id,
-                        "CLI stdin pipe closed (stale session); dropping session for fresh respawn"
+                        error = %msg,
+                        "CLI session unusable (stdin closed/unavailable); dropping session for fresh respawn"
                     );
                     self.retire_broken_session(&session, &session_id, &mcp_session_id).await;
                     return Err(anyhow::anyhow!(
-                        "provider_error: broken pipe — CLI stdin closed; stale session dropped"
+                        "provider_error: CLI stdin unavailable — stale session dropped; retry with fresh session"
                     ));
                 }
                 return Err(e);
@@ -2261,18 +2263,20 @@ impl CliProvider for BridgeCliProvider {
 
         if !user_message.trim().is_empty() {
             if let Err(e) = session.send_user_message(&user_message).await {
-                if is_pipe_broken(&e) {
-                    // Reused CLI child already exited: its stdin pipe is dead.
+                let msg = e.to_string();
+                if is_pipe_broken(&e) || msg.contains("No stdin available") || msg.contains("stdin unavailable") {
+                    // Reused CLI child already exited or stdin was consumed (opencode run EOF).
                     // Drop the cache entry so the caller's transient retry spawns
-                    // a fresh child instead of echoing the raw OS error.
+                    // a fresh child instead of surfacing a raw stdin error.
                     tracing::warn!(
                         target: "agentgate.provider",
                         provider_id = %self.id,
-                        "CLI stdin pipe closed (stale session); dropping session for fresh respawn"
+                        error = %msg,
+                        "CLI session unusable (stdin closed/unavailable); dropping session for fresh respawn"
                     );
                     self.retire_broken_session(&session, &session_id, &mcp_session_id).await;
                     return Err(anyhow::anyhow!(
-                        "provider_error: broken pipe — CLI stdin closed; stale session dropped"
+                        "provider_error: CLI stdin unavailable — stale session dropped; retry with fresh session"
                     ));
                 }
                 return Err(e);

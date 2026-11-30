@@ -800,7 +800,11 @@ impl OpenCodeSession {
                         "--port".to_string(),
                         port.to_string()
                     ],
-                    "environment": { "AGENTGATE_SHIM_TOOLS": tools_json.clone() },
+                    "environment": {
+                        "AGENTGATE_SHIM_TOOLS": tools_json.clone(),
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                    },
                     "enabled": true
                 }
             });
@@ -808,7 +812,11 @@ impl OpenCodeSession {
                 "agentgate": {
                     "command": agentgate_bin,
                     "args": ["mcp-shim", "--session", session_id, "--token", token, "--host", bridge_host, "--port", &port.to_string()],
-                    "env": { "AGENTGATE_SHIM_TOOLS": tools_json }
+                    "env": {
+                        "AGENTGATE_SHIM_TOOLS": tools_json,
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                    }
                 }
             });
             info!(
@@ -1001,7 +1009,11 @@ impl OpenCodeSession {
                         "--port".to_string(),
                         port.to_string()
                     ],
-                    "environment": { "AGENTGATE_SHIM_TOOLS": tools_json.clone() },
+                    "environment": {
+                        "AGENTGATE_SHIM_TOOLS": tools_json.clone(),
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                    },
                     "enabled": true
                 }
             });
@@ -1009,7 +1021,11 @@ impl OpenCodeSession {
                 "agentgate": {
                     "command": agentgate_bin,
                     "args": ["mcp-shim", "--session", session_id, "--token", token, "--host", bridge_host, "--port", &port.to_string()],
-                    "env": { "AGENTGATE_SHIM_TOOLS": tools_json }
+                    "env": {
+                        "AGENTGATE_SHIM_TOOLS": tools_json,
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                    }
                 }
             });
             (mcp, mcp_servers)
@@ -1091,7 +1107,7 @@ impl OpenCodeSession {
         let wait_ms = std::env::var("AGENTGATE_MCP_INIT_WAIT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(150);
+            .unwrap_or(300);
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         Ok(())
     }
@@ -1145,7 +1161,8 @@ impl OpenCodeSession {
                 "Successfully wrote to opencode stdin"
             );
         } else {
-            warn!(target: "agentgate.bridge.opencode.stdin", "No stdin available to write to");
+            debug!(target: "agentgate.bridge.opencode.stdin", "No stdin available to write to (process likely exited)");
+            anyhow::bail!("opencode stdin unavailable: process likely exited");
         }
         Ok(())
     }

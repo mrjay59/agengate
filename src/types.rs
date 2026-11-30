@@ -130,6 +130,9 @@ pub struct ChatCompletionRequest {
     /// is reused across requests with the same session_id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// OpenAI-compatible user field; used as session fallback when session_id is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// Client-advertised MCP servers (AionUI/client-side). Merged into bridge-injected
     /// opencode config only when bridge.allow_client_mcp is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "mcpServers")]
