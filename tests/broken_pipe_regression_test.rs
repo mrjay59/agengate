@@ -398,6 +398,85 @@ async fn invalid_stream_event_before_output_is_retried_transparently() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "expected exactly one retry");
 }
 
+/// Provider emits an invalid stream event (non-string delta.content) BEFORE
+/// any meaningful output → classified as InvalidOutput → transient retry
+/// budget of 3 → recovers on the 4th attempt.
+struct InvalidStreamEventBudgetRecover {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CliProvider for InvalidStreamEventBudgetRecover {
+    fn id(&self) -> String {
+        "invalid-output-budget".into()
+    }
+    fn bin(&self) -> Option<String> {
+        Some("invalid-output-budget".into())
+    }
+    fn models(&self) -> Vec<String> {
+        vec!["invalid-output-budget-model".into()]
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn set_available(&mut self, _available: bool) {}
+    async fn check_available(&self) -> bool {
+        true
+    }
+    async fn scan_models(&self) -> Result<Vec<String>, anyhow::Error> {
+        Ok(vec!["invalid-output-budget-model".into()])
+    }
+    async fn send_chat_completion(
+        &self,
+        _model: &str,
+        _request: ChatCompletionRequest,
+    ) -> Result<ProviderResponse, anyhow::Error> {
+        Ok(ProviderResponse::Error(
+            "provider.invalid-output: Expected string at delta.content".into(),
+        ))
+    }
+    async fn send_chat_completion_stream(
+        &self,
+        _model: &str,
+        _request: ChatCompletionRequest,
+        tx: mpsc::Sender<RunEvent>,
+    ) -> Result<(), anyhow::Error> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        if attempt < 3 {
+            return Err(anyhow::anyhow!(
+                "provider_error: Invalid 9router/openai-compatible-chat stream event: Expected string | null | undefined at choices[0].delta.content"
+            ));
+        }
+        let _ = tx.send(RunEvent::Text { text: "recovered-after-3".into() }).await;
+        let _ = tx.send(RunEvent::Done { reason: FinishReason::Stop }).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn invalid_stream_event_gets_three_transient_retries_before_terminal() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = app_with(Box::new(InvalidStreamEventBudgetRecover { calls: calls.clone() })).await;
+
+    let resp = stream_request(app, "invalid-output-budget-model").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(15),
+        axum::body::to_bytes(resp.into_body(), usize::MAX),
+    )
+    .await
+    .expect("stream must terminate")
+    .unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+
+    assert!(text.contains("recovered-after-3"), "3-retry budget must recover, got: {text}");
+    assert!(
+        !text.contains("Invalid 9router"),
+        "raw provider string must never reach the client: {text}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "expected 3 retries + 1 success");
+}
+
 #[tokio::test]
 async fn terminal_invalid_stream_event_is_sanitized_for_the_client() {
     let app = app_with(Box::new(InvalidStreamEventTerminal)).await;

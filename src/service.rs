@@ -2919,7 +2919,11 @@ impl ServiceRegistry {
                     // (The native path already fails over without this gate.)
                     let can_failover_quota = !failed_over_to_9router
                         && is_opencode_quota_failover_candidate(&provider_id, &model);
-                    let can_transient_retry = transient_retries < 1
+                    // FIX-INVALID-OUTPUT-FAILOVER: 9router intermittently emits
+                    // non-string delta.content mid-stream; suppress it so the
+                    // caller can reroute instead of breaking the client stream.
+                    let can_failover_invalid = can_failover_quota;
+                    let can_transient_retry = transient_retries < 3
                         && !had_meaningful_output.load(Ordering::Relaxed);
                     let forwarder = tokio::spawn(async move {
                         let mut run_for_park = run_for_park_this;
@@ -2941,6 +2945,15 @@ impl ServiceRegistry {
                                             if can_failover_quota && is_quota_error(message) {
                                                 suppressed_retry_error = Some(message.clone());
                                                 continue; // don't forward; let caller failover (quota)
+                                            }
+                                            if can_failover_invalid
+                                                && matches!(
+                                                    crate::transport::classify_message(message),
+                                                    crate::transport::TransportErrorClass::InvalidOutput,
+                                                )
+                                            {
+                                                suppressed_retry_error = Some(message.clone());
+                                                continue; // don't forward; let caller retry/failover
                                             }
                                             if !had_output.load(Ordering::Relaxed) && can_transient_retry && is_transient_bridge_error(message) {
                                                 suppressed_retry_error = Some(message.clone());
@@ -3177,7 +3190,10 @@ impl ServiceRegistry {
                             crate::transport::TransportErrorClass::BrokenPipe
                             | crate::transport::TransportErrorClass::Readiness
                             | crate::transport::TransportErrorClass::ConnectionRefused
-                            | crate::transport::TransportErrorClass::ConnectionReset => 3,
+                            | crate::transport::TransportErrorClass::ConnectionReset
+                            // FIX-INVALID-OUTPUT: 9router frequently emits
+                            // non-string delta.content; one retry was not enough.
+                            | crate::transport::TransportErrorClass::InvalidOutput => 3,
                             _ => 1,
                         };
                         if transient_retries < max_transient_retries
@@ -3207,6 +3223,66 @@ impl ServiceRegistry {
                             had_meaningful_output.store(false, Ordering::Relaxed);
                             let backoff_ms = 500u64.saturating_mul(transient_retries as u64);
                             tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
+                        // FIX-INVALID-OUTPUT-FAILOVER: after the transient budget
+                        // is exhausted (no output) or the stream broke mid
+                        // tool-call flow (output already sent), reroute to a
+                        // healthy free model instead of terminating the client
+                        // stream with a raw provider error.
+                        let invalid_output_failover = matches!(
+                            retry_class,
+                            crate::transport::TransportErrorClass::InvalidOutput,
+                        )
+                        && !failed_over_to_9router
+                        && is_opencode_quota_failover_candidate(&provider_id, &model);
+                        if invalid_output_failover {
+                            failed_over_to_9router = true;
+                            let from_model = model.clone();
+                            crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                            let mut failover_candidates: Vec<crate::gateway::LbCandidate> = opencode_free_models.iter()
+                                .filter(|m| !m.eq_ignore_ascii_case(&from_model))
+                                .map(|m| crate::gateway::LbCandidate::new(m.clone(), provider_id.clone()))
+                                .collect();
+                            let mut eligible = Vec::new();
+                            {
+                                let st = quota_state_clone.read().await;
+                                for candidate in failover_candidates.drain(..) {
+                                    if !st.is_disabled(&candidate.key(), now) { eligible.push(candidate); }
+                                }
+                            }
+                            model = match crate::gateway::lb::select(
+                                crate::gateway::DEFAULT_FREE_POOL,
+                                &eligible,
+                                &from_model,
+                                "invalid_stream_event",
+                                req.session_id.as_deref(),
+                                None,
+                            ).await {
+                                Some(selection) => selection.model,
+                                None => crate::gateway::lb::fallback_selection(
+                                    crate::gateway::DEFAULT_FREE_POOL, &from_model, "pool_exhausted",
+                                ).await.model,
+                            };
+                            req.model = model.clone();
+                            req.agentgate_force_fresh_cli_session = true;
+                            if let Some(sid) = req.session_id.clone() {
+                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                            }
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                from_model = %from_model,
+                                to_model = %model,
+                                "invalid stream event on opencode; failing over to another free model"
+                            );
+                            crate::metrics::init_metrics().record_error("bridge_invalid_output_failover", "invalid_output");
+                            if let Some(ref mut r) = returned_run {
+                                r.fail("invalid_output_failover".to_string());
+                                bridge_for_park.runs().write().await.insert(r.id.clone(), r.clone());
+                            }
+                            run_for_park = returned_run;
+                            had_meaningful_output.store(false, Ordering::Relaxed);
                             continue;
                         }
                         // FIX-TRANSPORT-CLASSIFY: terminal stream errors also
