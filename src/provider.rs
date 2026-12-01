@@ -1187,6 +1187,7 @@ pub fn render_conversation(
     messages: &[crate::types::ChatMessage],
     max_prompt_chars: Option<usize>,
     max_result_bytes: Option<usize>,
+    max_history_messages: Option<usize>,
 ) -> String {
     use crate::types::MessageRole;
 
@@ -1197,8 +1198,14 @@ pub fn render_conversation(
     let budget = max_prompt_chars.unwrap_or(64_000);
     // A single giant result must not crowd out the rest of the conversation.
     let per_part = max_result_bytes.unwrap_or(262_144).min(16_384);
+    let history_window = max_history_messages.unwrap_or(0);
+    let windowed_messages: &[crate::types::ChatMessage] = if history_window > 0 && messages.len() > history_window {
+        &messages[messages.len() - history_window..]
+    } else {
+        messages
+    };
 
-    let blocks: Vec<String> = messages
+    let blocks: Vec<String> = windowed_messages
         .iter()
         .filter_map(|msg| {
             let block = match msg.role {
@@ -1260,11 +1267,13 @@ pub fn render_conversation(
         }
     }
 
+    let dropped_by_window = messages.len().saturating_sub(windowed_messages.len());
+    let dropped_total = dropped_by_window + start;
     let mut out = String::with_capacity(used + 128);
-    if start > 0 {
+    if dropped_total > 0 {
         out.push_str(&format!(
-            "[... {} earlier messages truncated to keep prompt under {} bytes]\n\n",
-            start, budget
+            "[... {} earlier messages omitted (history_window={}, prompt_budget={} bytes)]\n\n",
+            dropped_total, history_window, budget
         ));
     }
     if start < blocks.len() {
@@ -1365,6 +1374,8 @@ pub struct BridgeCliProvider {
     allow_client_mcp: bool,
     /// Tool injection limits (QUOTA-01)
     limits: crate::config::LimitsConfig,
+    /// Cache rendered/normalized tool schemas by request tools fingerprint.
+    tool_schema_cache: std::sync::Mutex<std::collections::HashMap<u64, Vec<crate::bridge::ToolSchema>>>,
     /// Cache of persistent sessions (keyed by session_id) for keep_alive mode.
     /// When keep_alive is enabled, sessions are stored here instead of being closed.
     /// Using Arc to allow cloning and sharing sessions across requests.
@@ -1379,6 +1390,7 @@ pub struct BridgeCliProvider {
     /// Limits for prompt rendering
     max_prompt_chars: usize,
     max_result_bytes: usize,
+    max_history_messages: usize,
 }
 
 /// Parse a keep_alive value into a duration. Accepts "10m", "600s", "600",
@@ -1519,6 +1531,7 @@ impl BridgeCliProvider {
         let limits = limits.cloned().unwrap_or_default();
         let max_prompt_chars = limits.max_prompt_chars;
         let max_result_bytes = limits.max_result_bytes;
+        let max_history_messages = limits.max_history_messages;
 
         let keep_alive_ttl = parse_keep_alive_ttl(config.keep_alive.as_deref());
         let persistent_sessions = Arc::new(RwLock::new(HashMap::new()));
@@ -1542,10 +1555,12 @@ impl BridgeCliProvider {
             passthrough_mcp_denylist,
             allow_client_mcp,
             limits,
+            tool_schema_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             persistent_sessions,
             persistent_opencode_sessions: Arc::new(RwLock::new(HashMap::new())),
             max_prompt_chars,
             max_result_bytes,
+            max_history_messages,
         })
     }
 
@@ -1612,6 +1627,35 @@ impl BridgeCliProvider {
     /// Build the MCP tool schemas for this request.
     /// Applies OpenAI-safe name aliasing, `$ref` inlining, and schema
     /// normalization (spec §8) before the schemas are handed to the bridge.
+    fn prioritize_tool_schemas(
+        schemas: Vec<crate::bridge::ToolSchema>,
+        prefixes: &[String],
+    ) -> Vec<crate::bridge::ToolSchema> {
+        if prefixes.is_empty() || schemas.len() <= 1 {
+            return schemas;
+        }
+        let mut priority = Vec::with_capacity(schemas.len());
+        let mut rest = Vec::with_capacity(schemas.len());
+        for schema in schemas {
+            if prefixes.iter().any(|p| !p.is_empty() && schema.name.starts_with(p.as_str())) {
+                priority.push(schema);
+            } else {
+                rest.push(schema);
+            }
+        }
+        priority.extend(rest);
+        priority
+    }
+
+    fn tool_names_preview(tools: &[crate::bridge::ToolSchema], max: usize) -> String {
+        let names: Vec<&str> = tools.iter().take(max).map(|t| t.name.as_str()).collect();
+        let mut s = names.join(",");
+        if tools.len() > max {
+            s.push_str(&format!(",...(+{} more)", tools.len() - max));
+        }
+        s
+    }
+
     pub fn tool_schemas_from_request(
         &self,
         request: &crate::types::ChatCompletionRequest,
@@ -1619,42 +1663,67 @@ impl BridgeCliProvider {
         use crate::openai::tools::{
             inline_refs, normalize_schema, openai_name_alias, SchemaProfile,
         };
+        use std::hash::{Hash, Hasher};
 
         let profile = match self.id.as_str() {
             "gemini" => SchemaProfile::StrictGemini,
             _ => SchemaProfile::OpenAI,
         };
 
-        request
-            .tools
-            .as_ref()
-            .map(|tools| {
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, t)| {
-                        let raw_name = openai_name_alias(&t.function.name, index);
-                        // Normalize client tool names to opencode canonical names
-                        let name = crate::openai::tools::canonical_tool_name(&raw_name);
-                        let description = t.function.description.clone().unwrap_or_default();
-                        let parameters = t
-                            .function
-                            .parameters
-                            .clone()
-                            .map(inline_refs)
-                            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
-                        let schema = crate::bridge::ToolSchema {
-                            name,
-                            description,
-                            parameters,
-                            provider: self.id.clone(),
-                            workspace: "default".to_string(),
-                        };
-                        normalize_schema(&schema, profile)
-                    })
-                    .collect()
+        let Some(tools) = request.tools.as_ref() else {
+            return Vec::new();
+        };
+
+        // Cache key: hash of tool names/descriptions/schemas + provider profile.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.id.hash(&mut hasher);
+        std::mem::discriminant(&profile).hash(&mut hasher);
+        if let Ok(serialized) = serde_json::to_string(tools) {
+            serialized.hash(&mut hasher);
+        } else {
+            tools.len().hash(&mut hasher);
+        }
+        let key = hasher.finish();
+
+        if let Ok(cache) = self.tool_schema_cache.lock() {
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+
+        let rendered: Vec<crate::bridge::ToolSchema> = tools
+            .iter()
+            .enumerate()
+            .map(|(index, t)| {
+                let raw_name = openai_name_alias(&t.function.name, index);
+                // Normalize client tool names to opencode canonical names
+                let name = crate::openai::tools::canonical_tool_name(&raw_name);
+                let description = t.function.description.clone().unwrap_or_default();
+                let parameters = t
+                    .function
+                    .parameters
+                    .clone()
+                    .map(inline_refs)
+                    .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+                let schema = crate::bridge::ToolSchema {
+                    name,
+                    description,
+                    parameters,
+                    provider: self.id.clone(),
+                    workspace: "default".to_string(),
+                };
+                normalize_schema(&schema, profile)
             })
-            .unwrap_or_default()
+            .collect();
+
+        if let Ok(mut cache) = self.tool_schema_cache.lock() {
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(key, rendered.clone());
+        }
+
+        rendered
     }
 
     async fn release_session(&self, session_id: &Option<String>) {
@@ -1809,30 +1878,59 @@ impl CliProvider for BridgeCliProvider {
             }
         }
 
-        let (session, should_store, mcp_session_id): (
+        let (session, should_store, mcp_session_id, resumed_cli): (
             Arc<dyn crate::provider::bridge::BridgeSession>,
             bool,
             Option<String>,
+            bool,
         ) = if let Some(existing) = existing_session {
             // Reuse existing persistent session
             tracing::info!(target: "bridge.cli", session_id = %session_id, "Reusing persistent session");
-            (existing, false, None)
+            (existing, false, None, true)
         } else {
             // Register the MCP session before spawning so /_bridge/mcp/{id} is known
             // to the bridge server (spec §9.2).
             let mut tool_schemas = self.tool_schemas_from_request(&request);
-            // Inject agentgate built-in discovery tools (check_mcp_local, skill_local)
-            // so the model can inspect local MCP servers and skills.
-            tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
-            // Determine max_inject based on model type: free models (beam-free, etc.) get limited injection
-              // to avoid provider.free-limit errors, while paid models get full tool access.
-              let is_free_model = model.to_lowercase().ends_with("-free");
-              let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
+            let is_free_model = {
+                let l = model.to_lowercase();
+                l.ends_with("-free") || l.contains("free-forever") || l.contains("free_forever") || l == "free"
+            };
+            // Token saver: skip non-essential built-in discovery tools in minimal
+            // toolset mode or for free models to keep schema overhead low.
+            let include_builtins = !self.limits.minimal_toolset && !is_free_model;
+            if include_builtins {
+                tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
+            }
+            let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
+            let before_names = Self::tool_names_preview(&tool_schemas, 20);
+            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes);
+            let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas_for_bridge: Vec<_> = if tool_schemas.len() > max_inject {
-                tracing::warn!(model = %model, total = tool_schemas.len(), max = max_inject, "Truncating injected tools");
-                tool_schemas[..max_inject].to_vec()
+                let truncated = tool_schemas[..max_inject].to_vec();
+                tracing::warn!(
+                    model = %model,
+                    session_id = %session_id,
+                    total = tool_schemas.len(),
+                    max = max_inject,
+                    priority_prefixes = ?self.limits.priority_tool_prefixes,
+                    before_tools = %before_names,
+                    after_priority_tools = %after_priority_names,
+                    injected_tools = %Self::tool_names_preview(&truncated, 20),
+                    "Truncating injected tools (priority prefixes retained first)"
+                );
+                truncated
             } else {
-                tool_schemas.clone()
+                tracing::debug!(
+                    model = %model,
+                    session_id = %session_id,
+                    total = tool_schemas.len(),
+                    max = max_inject,
+                    priority_prefixes = ?self.limits.priority_tool_prefixes,
+                    before_tools = %before_names,
+                    injected_tools = %after_priority_names,
+                    "Injected tools prepared"
+                );
+                tool_schemas
             };
             // FIX-SESSION-TOOLS: register the same truncated list that is handed
             // to the shim/config; registering the full 91-tool list made
@@ -1904,6 +2002,7 @@ impl CliProvider for BridgeCliProvider {
             ));
 
             // Start bridge session (spawns CLI with MCP config)
+            crate::metrics::init_metrics().record_provider_spawn(&self.id, &model);
             let session = provider.start_bridge(bridge_config, client).await?;
 
             // Convert Box to Arc for persistent session storage
@@ -1916,20 +2015,46 @@ impl CliProvider for BridgeCliProvider {
                 }
             }
 
-            (session, keep_alive, mcp_session_id)
+            let resumed = resume_cli_sid.is_some();
+            (session, keep_alive, mcp_session_id, resumed)
         };
 
         // Send the structured conversation to the CLI so system instructions,
         // assistant tool calls, and tool results survive (spec §11.2).
+        // Token Saver: when resuming an existing CLI session (keep-alive reuse or
+        // --session resume), send only the delta tail after the last assistant
+        // message. The CLI already holds prior context; full replay wastes tokens.
+        let render_messages: &[crate::types::ChatMessage] = if resumed_cli {
+            let last_assistant = request.messages.iter().rposition(|m| matches!(m.role, crate::types::MessageRole::Assistant));
+            match last_assistant {
+                Some(idx) if idx + 1 < request.messages.len() => &request.messages[idx + 1..],
+                _ => &request.messages,
+            }
+        } else {
+            &request.messages
+        };
         let mut user_message = render_conversation(
-            &request.messages,
+            render_messages,
             Some(self.max_prompt_chars),
             Some(self.max_result_bytes),
+            Some(self.max_history_messages),
         );
+        if resumed_cli && user_message.trim().is_empty() {
+            user_message = render_conversation(
+                &request.messages,
+                Some(self.max_prompt_chars),
+                Some(self.max_result_bytes),
+                Some(self.max_history_messages),
+            );
+        }
+        let prompt_bytes = user_message.len() as u64;
+        crate::metrics::init_metrics().observe_prompt_bytes(&self.id, &model, prompt_bytes);
         tracing::info!(
             model = %model,
             messages = request.messages.len(),
-            prompt_bytes = user_message.len(),
+            rendered_messages = render_messages.len(),
+            resumed_cli = resumed_cli,
+            prompt_bytes = prompt_bytes,
             budget_bytes = self.max_prompt_chars,
             "rendered prompt for CLI"
         );
@@ -2117,30 +2242,59 @@ impl CliProvider for BridgeCliProvider {
             }
         }
 
-        let (session, should_store, mcp_session_id): (
+        let (session, should_store, mcp_session_id, resumed_cli): (
             Arc<dyn crate::provider::bridge::BridgeSession>,
             bool,
             Option<String>,
+            bool,
         ) = if let Some(existing) = existing_session {
             // Reuse existing persistent session
             tracing::info!(target: "bridge.cli", session_id = %session_id, "Reusing persistent session (stream)");
-            (existing, false, None)
+            (existing, false, None, true)
         } else {
             // Register the MCP session before spawning so /_bridge/mcp/{id} is known
             // to the bridge server (spec §9.2).
             let mut tool_schemas = self.tool_schemas_from_request(&request);
-            // Inject agentgate built-in discovery tools (check_mcp_local, skill_local)
-            // so the model can inspect local MCP servers and skills.
-            tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
-            // Determine max_inject based on model type: free models (beam-free, etc.) get limited injection
-              // to avoid provider.free-limit errors, while paid models get full tool access.
-              let is_free_model = model.to_lowercase().ends_with("-free");
-              let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
+            let is_free_model = {
+                let l = model.to_lowercase();
+                l.ends_with("-free") || l.contains("free-forever") || l.contains("free_forever") || l == "free"
+            };
+            // Token saver: skip non-essential built-in discovery tools in minimal
+            // toolset mode or for free models to keep schema overhead low.
+            let include_builtins = !self.limits.minimal_toolset && !is_free_model;
+            if include_builtins {
+                tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
+            }
+            let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
+            let before_names = Self::tool_names_preview(&tool_schemas, 20);
+            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes);
+            let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas_for_bridge: Vec<_> = if tool_schemas.len() > max_inject {
-                tracing::warn!(model = %model, total = tool_schemas.len(), max = max_inject, "Truncating injected tools");
-                tool_schemas[..max_inject].to_vec()
+                let truncated = tool_schemas[..max_inject].to_vec();
+                tracing::warn!(
+                    model = %model,
+                    session_id = %session_id,
+                    total = tool_schemas.len(),
+                    max = max_inject,
+                    priority_prefixes = ?self.limits.priority_tool_prefixes,
+                    before_tools = %before_names,
+                    after_priority_tools = %after_priority_names,
+                    injected_tools = %Self::tool_names_preview(&truncated, 20),
+                    "Truncating injected tools (priority prefixes retained first)"
+                );
+                truncated
             } else {
-                tool_schemas.clone()
+                tracing::debug!(
+                    model = %model,
+                    session_id = %session_id,
+                    total = tool_schemas.len(),
+                    max = max_inject,
+                    priority_prefixes = ?self.limits.priority_tool_prefixes,
+                    before_tools = %before_names,
+                    injected_tools = %after_priority_names,
+                    "Injected tools prepared"
+                );
+                tool_schemas
             };
             // FIX-SESSION-TOOLS: register the same truncated list that is handed
             // to the shim/config; registering the full 91-tool list made
@@ -2212,6 +2366,7 @@ impl CliProvider for BridgeCliProvider {
             ));
 
             // Start bridge session
+            crate::metrics::init_metrics().record_provider_spawn(&self.id, &model);
             let session = provider.start_bridge(bridge_config, client).await?;
 
             // Convert Box to Arc for persistent session storage
@@ -2224,20 +2379,46 @@ impl CliProvider for BridgeCliProvider {
                 }
             }
 
-            (session, keep_alive, mcp_session_id)
+            let resumed = resume_cli_sid.is_some();
+            (session, keep_alive, mcp_session_id, resumed)
         };
 
         // Send the structured conversation to the CLI so system instructions,
         // assistant tool calls, and tool results survive (spec §11.2).
+        // Token Saver: when resuming an existing CLI session (keep-alive reuse or
+        // --session resume), send only the delta tail after the last assistant
+        // message. The CLI already holds prior context; full replay wastes tokens.
+        let render_messages: &[crate::types::ChatMessage] = if resumed_cli {
+            let last_assistant = request.messages.iter().rposition(|m| matches!(m.role, crate::types::MessageRole::Assistant));
+            match last_assistant {
+                Some(idx) if idx + 1 < request.messages.len() => &request.messages[idx + 1..],
+                _ => &request.messages,
+            }
+        } else {
+            &request.messages
+        };
         let mut user_message = render_conversation(
-            &request.messages,
+            render_messages,
             Some(self.max_prompt_chars),
             Some(self.max_result_bytes),
+            Some(self.max_history_messages),
         );
+        if resumed_cli && user_message.trim().is_empty() {
+            user_message = render_conversation(
+                &request.messages,
+                Some(self.max_prompt_chars),
+                Some(self.max_result_bytes),
+                Some(self.max_history_messages),
+            );
+        }
+        let prompt_bytes = user_message.len() as u64;
+        crate::metrics::init_metrics().observe_prompt_bytes(&self.id, &model, prompt_bytes);
         tracing::info!(
             model = %model,
             messages = request.messages.len(),
-            prompt_bytes = user_message.len(),
+            rendered_messages = render_messages.len(),
+            resumed_cli = resumed_cli,
+            prompt_bytes = prompt_bytes,
             budget_bytes = self.max_prompt_chars,
             "rendered prompt for CLI"
         );
@@ -2579,7 +2760,18 @@ impl CliProvider for BridgeCliProvider {
             }
 
             // Cleanup session
-            if !keep_alive_flag {
+            if client_disconnected {
+                // Client gone: do not keep an abandoned mid-turn session alive.
+                // Remove from persistent cache if present, then close.
+                let mut sessions = persistent_sessions_clone.write().await;
+                if let Some(old) = sessions.remove(&session_id_for_cleanup) {
+                    drop(sessions);
+                    let _ = old.session.close().await;
+                } else {
+                    drop(sessions);
+                    let _ = session_for_cleanup_task.close().await;
+                }
+            } else if !keep_alive_flag {
                 let _ = session_for_cleanup_task.close().await;
             } else if should_store_flag {
                 // Bound the persistent-session cache the same way as the

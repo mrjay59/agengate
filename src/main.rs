@@ -483,6 +483,18 @@ async fn main() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("AGENTGATE_SHIM_TOOLS env var required: {}", e))?;
             let tools: Vec<agentgate::bridge::ToolSchema> = serde_json::from_str(&tools_json)
                 .map_err(|e| anyhow::anyhow!("Failed to parse AGENTGATE_SHIM_TOOLS: {}", e))?;
+            let tool_names_preview: String = tools
+                .iter()
+                .take(20)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::info!(
+                session_id = %session,
+                n_tools = tools.len(),
+                tool_names = %tool_names_preview,
+                "MCP shim loaded tools from AGENTGATE_SHIM_TOOLS"
+            );
 
             let config = agentgate::provider::bridge::shim::ShimConfig {
                 session_id: session.clone(),

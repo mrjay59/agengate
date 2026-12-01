@@ -511,6 +511,12 @@ impl ServiceRegistry {
     }
 
     pub async fn is_model_quota_disabled(&self, provider_id: &str, model: &str) -> bool {
+        let ml = model.trim().to_lowercase();
+        // Never treat the 9router/free-forever aggregator as quota-disabled;
+        // it has internal failover and is the last-resort free routing target.
+        if ml.contains("9router/free-forever") || ml.contains("9router/free_forever") {
+            return false;
+        }
         let now = Self::now_unix();
         let key = Self::quota_model_key(provider_id, model);
         let st = self.quota_state.read().await;
@@ -1455,7 +1461,8 @@ impl ServiceRegistry {
             // FIX-QUOTA-FREE: align with provider.rs / opencode.rs suffix match
             // so paid models that merely contain "free" are not misclassified.
             let model_lower = request.model.to_lowercase();
-            let is_free_model = model_lower.ends_with("-free") || model_lower == "free";
+            let is_free_model = model_lower.ends_with("-free") || model_lower == "free"
+                || model_lower.contains("free-forever") || model_lower.contains("free_forever");
             if !is_free_model && tools.len() > limits.max_tools {
                 return Err(AppError::ToolError(format!(
                     "too_many_tools ({} > {})",
@@ -1643,9 +1650,7 @@ impl ServiceRegistry {
                 model = request.model.clone();
             }
             let final_disabled = self.is_model_quota_disabled(&provider_id, &request.model).await;
-            let is_fallback = request.model.to_lowercase().contains("9router/free-forever")
-                || request.model.to_lowercase().contains("9router/free_forever");
-            if final_disabled || (original_disabled && is_fallback) {
+            if final_disabled {
                 crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                 return Err(AppError::QuotaExceeded {
                     reason: format!(
@@ -2058,9 +2063,7 @@ impl ServiceRegistry {
             // FIX-QUOTA-NO-SPAWN: never spawn CLI for a model that is still
             // quota-disabled, or when pool exhausted to fallback.
             let final_disabled = self.is_model_quota_disabled(provider_id, &request.model).await;
-            let is_fallback = request.model.to_lowercase().contains("9router/free-forever")
-                || request.model.to_lowercase().contains("9router/free_forever");
-            if final_disabled || (original_disabled && is_fallback) {
+            if final_disabled {
                 drop(permit);
                 crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                 return Err(AppError::QuotaExceeded {
@@ -2816,7 +2819,7 @@ impl ServiceRegistry {
                     };
                     let disabled = { quota_state_clone.read().await.is_disabled(&model_key, now) };
                     let ml = model.to_lowercase();
-                    let is_free = ml.ends_with("-free") || ml == "free";
+                    let is_free = ml.ends_with("-free") || ml == "free" || ml.contains("free-forever") || ml.contains("free_forever");
                     if disabled || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever")) {
                         let reason = if disabled { "quota_disabled" } else { "free_policy" };
                         // FIX-LB: use the quota-aware free pool instead of a
@@ -2869,25 +2872,29 @@ impl ServiceRegistry {
                     }
                 }
                 // FIX-QUOTA-NO-SPAWN: never spawn CLI for a model that is still
-                // quota-disabled after reroute/fallback, or when the free pool is
-                // exhausted (fallback selected with no healthy alternative).
-                if provider_id == "opencode" && (pool_exhausted_fallback || {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                    let key = {
-                        let ml = model.trim().to_lowercase();
-                        if ml.starts_with("agg/") { ml[4..].to_string() } else { ml.clone() }
+                // quota-disabled. The 9router/free-forever aggregator is the allowed
+                // last-resort fallback (never treated as quota-disabled).
+                if provider_id == "opencode" {
+                    let ml = model.trim().to_lowercase();
+                    let is_aggregator = ml.contains("9router/free-forever") || ml.contains("9router/free_forever");
+                    let disabled = if is_aggregator {
+                        false
+                    } else {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                        let key = if ml.starts_with("agg/") { ml[4..].to_string() } else { ml.clone() };
+                        quota_state_clone.read().await.is_disabled(&key, now)
                     };
-                    quota_state_clone.read().await.is_disabled(&key, now)
-                }) {
-                    crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
-                    let _ = tx.send(RunEvent::Error {
-                        message: format!(
-                            "quota_exceeded: model '{}' is quota-disabled and no healthy free alternative is available",
-                            model
-                        ),
-                        code: Some("quota_exceeded".to_string()),
-                    }).await;
-                    return;
+                    if disabled {
+                        crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
+                        let _ = tx.send(RunEvent::Error {
+                            message: format!(
+                                "quota_exceeded: model '{}' is quota-disabled and no healthy free alternative is available",
+                                model
+                            ),
+                            code: Some("quota_exceeded".to_string()),
+                        }).await;
+                        return;
+                    }
                 }
                 loop {
                     // Proxy the event channel so we can park the Run at the exact
@@ -2979,7 +2986,23 @@ impl ServiceRegistry {
                         None
                     });
 
-                    let stream_result = provider.send_chat_completion_stream(&model, req.clone(), inner_tx).await;
+                    let mut provider_task = {
+                        let provider = provider.clone();
+                        let model = model.clone();
+                        let req = req.clone();
+                        tokio::spawn(async move { provider.send_chat_completion_stream(&model, req, inner_tx).await })
+                    };
+                    let stream_result = tokio::select! {
+                        res = &mut provider_task => match res {
+                            Ok(r) => r,
+                            Err(e) => Err(anyhow::anyhow!("provider stream task failed: {}", e)),
+                        },
+                        _ = tx.closed() => {
+                            tracing::info!(target: "agentgate.transport", provider_id = %provider_id, model = %model, "client disconnected; aborting provider stream");
+                            provider_task.abort();
+                            Err(anyhow::anyhow!("client disconnected"))
+                        }
+                    };
                     let mut returned_run = forwarder.await.ok().flatten();
                     let captured_failover = failover_capture.lock().await.clone();
 

@@ -51,6 +51,30 @@ async fn metrics_endpoint_returns_prometheus_text() {
     assert!(s.contains("agentgate_ttft_seconds_count"), "body: {}", s);
 }
 
+#[test]
+fn metric_label_maps_are_bounded() {
+    use agentgate::metrics::{Metrics, MAX_LABEL_SERIES};
+
+    let m = Metrics::new();
+    // Far more distinct label series than the cap — e.g. client-controlled
+    // HTTP paths in the wild. The map must not grow without bound.
+    for i in 0..(MAX_LABEL_SERIES + 128) {
+        m.record_http_request("GET", &format!("/run/{}", i), 200);
+    }
+    let rendered = m.render_prometheus_full();
+    let series = rendered
+        .lines()
+        .filter(|l| l.starts_with("agentgate_http_requests_total{"))
+        .count();
+    assert!(series > 0, "metric series unexpectedly empty");
+    assert!(
+        series <= MAX_LABEL_SERIES,
+        "unbounded metric series: {} > {}",
+        series,
+        MAX_LABEL_SERIES
+    );
+}
+
 #[tokio::test]
 async fn chat_response_carries_x_agentgate_headers() {
     let mut registry = ServiceRegistry::new();

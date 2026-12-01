@@ -99,6 +99,28 @@ AgentGate acts as an **HTTP gateway** exposing a unified OpenAI-compatible `/v1/
 - [ ] **Request validation**: Schema validation for tool calls before bridge
 - [ ] **Timeout policies**: Configurable per-model timeouts
 
+## Token Saver Observability
+
+Metrics exposed via `GET /_metrics` (Prometheus text format):
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `agentgate_prompt_bytes_total` | `provider,model` | Total rendered prompt bytes sent to providers. High values indicate replay/compaction pressure. |
+| `agentgate_prompt_requests_total` | `provider,model` | Number of prompt observations (CLI renders). |
+| `agentgate_response_tokens_total` | `provider,model,direction` | Token accounting. `direction=completion_estimate` is a chars/4 estimate when provider usage is unavailable. |
+| `agentgate_provider_spawns_total` | `provider,model` | CLI/bridge spawn attempts. Spikes correlate with failover, stale session retirement, or no keep-alive reuse. |
+| `agentgate_failover_total` | `provider,from_model,to_model,reason` | Model failover/reroute events (`quota_exhausted`, `model_unavailable`, `quota_disabled`, `free_policy`). |
+| `agentgate_quota_cooldown_events_total` | `provider,model,state` | Quota cooldown lifecycle: `disabled`, `cooldown_extended`, `reenabled`. |
+| `agentgate_quota_errors_total` | `provider,model` | Raw quota/free-limit/429 detections. |
+| `agentgate_quota_tokens_total` / `agentgate_quota_bytes_total` | `direction,provider,model,key_id` | Existing quota accounting by key. |
+
+Quota-burn causes to watch:
+- **Large replay prompts**: `prompt_bytes_total / prompt_requests_total` grows; inspect `max_prompt_chars`, replay history, and compaction.
+- **Failover spawn storms**: `provider_spawns_total` and `failover_total` rise together; check `quota_cooldown_events_total` and upstream 429/free-limit logs.
+- **Tool injection overhead**: compare `tool_injected_total` with prompt bytes; large tool schemas increase prompt bytes before user content.
+- **No session reuse**: repeated spawns with same session/model indicate keep-alive/session retirement issues.
+- **Cooldown churn**: frequent `disabled`/`reenabled` means quota window is tight or models are being retried too aggressively.
+
 ### Phase 3: Multi-tenancy (Week 3)
 - [ ] **Workspaces**: Isolated tool schemas / provider configs per workspace
 - [ ] **API key scopes**: Per-key provider/model restrictions

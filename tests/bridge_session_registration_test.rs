@@ -168,7 +168,7 @@ fn render_conversation_keeps_roles_tool_calls_and_results() {
         ),
     ];
 
-    let rendered = agentgate::provider::render_conversation(&messages, None, None);
+    let rendered = agentgate::provider::render_conversation(&messages, None, None, None);
     // IMPL-TOOL-02: system messages are stripped from rendered output (passed via CLI --system flag)
     assert!(!rendered.contains("[system]"));
     assert!(rendered.contains("[user]"));

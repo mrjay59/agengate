@@ -1,0 +1,56 @@
+{
+  "providers": {
+    "openrouter": {
+      "id": "openrouter",
+      "name": "",
+      "provider_kind": "http_openai_compatible",
+      "mode": "auto",
+      "enabled": true,
+      "base_url": "https://openrouter.ai/api/v1",
+      "allow_private_base_url": true,
+      "chat_completions_path": null,
+      "models_path": null,
+      "auth_type": null,
+      "api_key_env": null,
+      "api_key": "sk-secret",
+      "default_model": null,
+      "models": [],
+      "proxy_id": null,
+      "proxy": {
+        "id": "openrouter",
+        "mode": "none",
+        "single_url": null,
+        "pool": [],
+        "strategy": "round_robin",
+        "healthcheck_url": null,
+        "healthcheck_interval_secs": 60,
+        "ban_on_429_secs": 60,
+        "ban_on_5xx_secs": 30,
+        "ban_on_timeout_secs": 30,
+        "fallback_direct": false,
+        "allow_private": true,
+        "enabled": true,
+        "created_at": 0,
+        "updated_at": 0
+      },
+      "created_at": 0,
+      "updated_at": 1796092806
+    }
+  },
+  "models": {},
+  "proxies": {},
+  "pools": {
+    "free_forever": {
+      "name": "free_forever",
+      "strategy": "weighted_round_robin",
+      "sticky_key": "session_id",
+      "cooldown_on_quota_secs": 43200,
+      "members": [],
+      "fallback": [
+        "opencode/9router/free-forever"
+      ],
+      "enabled": true
+    }
+  },
+  "updated_at": 1796092806
+}

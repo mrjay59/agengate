@@ -368,6 +368,14 @@ impl ClaudeSession {
                     env: Some({
                         let mut env = HashMap::new();
                         env.insert("AGENTGATE_SHIM_TOOLS".into(), tools_json);
+                        env.insert(
+                            "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS".into(),
+                            crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                        );
+                        env.insert(
+                            "AGENTGATE_SHIM_MAX_LIFETIME_SECS".into(),
+                            crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
+                        );
                         env
                     }),
                     headers: None,

@@ -111,6 +111,19 @@ pub struct LimitsConfig {
     /// budget turns into multi-MB prompts and 120 s+ latency on free models.
     #[serde(default = "default_64000")]
     pub max_prompt_chars: usize,
+    /// Maximum number of recent messages to include in rendered conversation.
+    /// Older messages are dropped before budget packing; 0 means unlimited.
+    #[serde(default = "default_80")]
+    pub max_history_messages: usize,
+    /// Minimal toolset mode: skip non-essential built-in tools and prefer
+    /// client-registered tools to reduce per-turn schema/token overhead.
+    #[serde(default)]
+    pub minimal_toolset: bool,
+    /// Tool name prefixes to prioritize before injection truncation. Matching
+    /// tools are retained first (deterministic, original relative order kept),
+    /// then remaining tools fill the budget. Empty = no priority reordering.
+    #[serde(default)]
+    pub priority_tool_prefixes: Vec<String>,
 }
 
 impl Default for LimitsConfig {
@@ -121,6 +134,9 @@ impl Default for LimitsConfig {
               max_schema_bytes: default_65536(),
             max_result_bytes: default_262144(),
             max_prompt_chars: default_64000(),
+            max_history_messages: default_80(),
+            minimal_toolset: false,
+            priority_tool_prefixes: Vec::new(),
         }
     }
 }
@@ -185,6 +201,7 @@ fn default_128() -> usize { 128 }
 fn default_65536() -> usize { 65536 }
 fn default_262144() -> usize { 262144 }
 fn default_64000() -> usize { 64_000 }
+fn default_80() -> usize { 80 }
 
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -916,6 +933,7 @@ minimal_free_model = true
 max_inject = 10
 max_tools = 128
 max_prompt_chars = 64000
+max_history_messages = 80
 max_result_bytes = 262144
 
 # Rendered-conversation limits actually used by the CLI/bridge provider.
@@ -924,6 +942,7 @@ max_result_bytes = 262144
 max_inject = 10
 max_tools = 128
 max_prompt_chars = 64000
+max_history_messages = 80
 max_result_bytes = 262144
 
 [routing]

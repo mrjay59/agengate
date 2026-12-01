@@ -341,7 +341,19 @@ impl OpenCodeSession {
                 model = %config.model,
                 "Free model detected — injecting MINIMAL opencode.json (MCP only, no tools/permission blocks)"
             );
-            Self::build_minimal_mcp_config(&mcp_token, mcp_port, &session_id, &transport, config.host.as_str(), &config.tools, config.passthrough_host_mcp, &config.passthrough_mcp_allowlist, &config.passthrough_mcp_denylist, config.allow_client_mcp, config.client_mcp_servers.as_ref())
+            Self::build_minimal_mcp_config(
+                &mcp_token,
+                mcp_port,
+                &session_id,
+                &transport,
+                config.host.as_str(),
+                &config.tools,
+                config.passthrough_host_mcp,
+                &config.passthrough_mcp_allowlist,
+                &config.passthrough_mcp_denylist,
+                config.allow_client_mcp,
+                config.client_mcp_servers.as_ref(),
+            )
         } else {
             Self::build_opencode_config_json(
                 &mcp_token,
@@ -1089,12 +1101,10 @@ impl OpenCodeSession {
     /// when opencode.json config is injected.
     fn is_free_model(model: &str) -> bool {
         let lower = model.to_lowercase();
-        // OpenCode free-tier models are published with a "-free" suffix
-        // (beam-free, iceman-free, flint-40b-free, deepseek-v4.1-flash-free, ...).
-        // Match on the suffix (and the common namespaced forms) instead of a
-        // loose `contains("free")` so paid models that merely mention "free"
-        // in their name are not forced into the minimal-config path.
         lower.ends_with("-free")
+            || lower.contains("free-forever")
+            || lower.contains("free_forever")
+            || lower == "free"
     }
 
     /// Wait for the CLI to initialize and connect to MCP
@@ -1107,7 +1117,7 @@ impl OpenCodeSession {
         let wait_ms = std::env::var("AGENTGATE_MCP_INIT_WAIT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(300);
+            .unwrap_or(200);
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         Ok(())
     }

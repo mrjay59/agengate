@@ -12,6 +12,14 @@ use tracing::{debug, info, warn};
 use crate::bridge::{BridgeClient, BridgeServer};
 use crate::provider::bridge::BridgeConfig;
 
+/// Default idle timeout for a client-spawned stdio shim. Must exceed the bridge
+/// `call_ttl_secs` (120s) and typical client thinking pauses between tool calls.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
+/// Default hard lifetime for a client-spawned stdio shim. Still a leak backstop,
+/// but long enough to survive a full multi-turn agent session. The session-gone
+/// watchdog is the primary reclamation path.
+pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 1800;
+
 /// Stdio shim configuration
 #[derive(Debug, Clone)]
 pub struct ShimConfig {
@@ -111,23 +119,28 @@ pub async fn run_stdio_shim(config: ShimConfig) -> Result<()> {
     // FIX-SHIM-LEAK: opencode in `serve --service` mode never closes the MCP
     // subprocess stdin, so relying on EOF alone leaks one `agentgate mcp-shim`
     // process per session. Bound the lifetime with an idle timeout. The default
-    // must exceed bridge `call_ttl_secs` (120s) so a held tools/call can still
-    // be resolved by the client.
+    // must comfortably exceed bridge `call_ttl_secs` (120s) so a held tools/call
+    // can still be resolved by the client. It must also cover a full agent turn
+    // where the client pauses between tool calls (thinking/reasoning time);
+    // 300s proved too short and killed live tool channels mid-session.
     let idle_secs = std::env::var("AGENTGATE_SHIM_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
     let idle_timeout = std::time::Duration::from_secs(idle_secs);
 
     // Hard ceiling independent of message activity. opencode's MCP client can
     // keep sending periodic messages (ping/tools-list), which resets the idle
-    // timer forever. A shim only serves one turn, so a finite lifetime is safe.
+    // timer forever. Clients may reuse one stdio shim across many turns, so the
+    // ceiling must outlast a long agent session; the primary reclamation path
+    // is the session-gone watchdog below. Keep a finite hard ceiling as a
+    // leak backstop, but make it long enough not to sever healthy sessions.
     let max_lifetime_secs = std::env::var("AGENTGATE_SHIM_MAX_LIFETIME_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(300);
+        .unwrap_or(DEFAULT_MAX_LIFETIME_SECS);
     info!(
         "Stdio shim lifetime limits: idle={}s max={}s for session {}",
         idle_secs, max_lifetime_secs, config.session_id
@@ -344,6 +357,12 @@ async fn handle_tools_list(req: JsonRpcRequest, config: &ShimConfig) -> JsonRpcR
             })
         })
         .collect();
+    debug!(
+        session_id = %config.session_id,
+        n_tools = tools.len(),
+        tool_names = %config.tools.iter().take(20).map(|t| t.name.as_str()).collect::<Vec<_>>().join(","),
+        "MCP shim tools/list response"
+    );
 
     JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
@@ -552,6 +571,16 @@ pub async fn spawn_stdio_shim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shim_lifetime_defaults_outlast_a_turn() {
+        // Must exceed the bridge call TTL (120s) and be long enough for a
+        // multi-turn agent session; the hard ceiling stays finite as a leak
+        // backstop. A regression to the old 300s/300s killed live tool channels.
+        assert!(DEFAULT_IDLE_TIMEOUT_SECS > 120);
+        assert!(DEFAULT_MAX_LIFETIME_SECS > DEFAULT_IDLE_TIMEOUT_SECS);
+        assert!(DEFAULT_MAX_LIFETIME_SECS <= 3600);
+    }
 
     #[test]
     fn test_json_rpc_serialization() {

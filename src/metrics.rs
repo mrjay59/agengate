@@ -6,6 +6,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Cardinality guard for the labeled counter/gauge maps below. Prometheus
+/// series keys are built from client-controlled or open-ended labels (HTTP
+/// path, key_id, target, ...), so without a cap they grow for the lifetime of
+/// the process. When a new series would cross this limit, an arbitrary half of
+/// the series is evicted. Metrics are counters/gauges — dropping history on
+/// overflow is preferable to unbounded memory growth.
+pub const MAX_LABEL_SERIES: usize = 2048;
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     /// Runs currently executing (gated by classification).
@@ -67,6 +75,18 @@ pub struct Metrics {
     pub quota_denied_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// FIX-KEYSTORE: key usage counter by key_id.
     pub key_usage_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Token Saver: prompt bytes by provider/model.
+    pub prompt_bytes_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Token Saver: prompt observation count by provider/model.
+    pub prompt_requests_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Token Saver: response/usage tokens by direction/provider/model.
+    pub response_tokens_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Token Saver: provider spawn attempts by provider/model.
+    pub provider_spawns_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Token Saver: failover events by provider/from/to/reason.
+    pub failover_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Token Saver: quota cooldown state changes by provider/model/state.
+    pub quota_cooldown_events_total: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 
     // ---- Phase 5 observability (spec §14) --------------------------------
     /// HTTP upstream requests by provider, model, target, result, mode.
@@ -121,6 +141,12 @@ impl Metrics {
             quota_bytes_total: std::sync::Mutex::new(std::collections::HashMap::new()),
             quota_denied_total: std::sync::Mutex::new(std::collections::HashMap::new()),
             key_usage_total: std::sync::Mutex::new(std::collections::HashMap::new()),
+            prompt_bytes_total: std::sync::Mutex::new(std::collections::HashMap::new()),
+            prompt_requests_total: std::sync::Mutex::new(std::collections::HashMap::new()),
+            response_tokens_total: std::sync::Mutex::new(std::collections::HashMap::new()),
+            provider_spawns_total: std::sync::Mutex::new(std::collections::HashMap::new()),
+            failover_total: std::sync::Mutex::new(std::collections::HashMap::new()),
+            quota_cooldown_events_total: std::sync::Mutex::new(std::collections::HashMap::new()),
             http_upstream_requests_total: std::sync::Mutex::new(std::collections::HashMap::new()),
             http_upstream_errors_total: std::sync::Mutex::new(std::collections::HashMap::new()),
             http_upstream_latency_ms_sum: AtomicU64::new(0),
@@ -201,6 +227,9 @@ impl Metrics {
     pub fn record_provider_concurrency(&self, provider: &str, delta: i64) {
         let key = format!("provider=\"{}\"", provider);
         let mut map = self.provider_concurrency.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&key) {
+            Self::cap_map(&mut map);
+        }
         let v = map.entry(key).or_insert(0);
         *v = (*v as i64 + delta).max(0) as u64;
     }
@@ -210,8 +239,24 @@ impl Metrics {
     }
 
     // New granular metrics methods
+    /// Evict an arbitrary half of a label map when it hits the cardinality cap.
+    /// Called only when inserting a *new* series, so hot existing series are
+    /// never dropped and steady-state maps well below the cap are untouched.
+    fn cap_map<V>(map: &mut std::collections::HashMap<String, V>) {
+        if map.len() >= MAX_LABEL_SERIES {
+            let victims: Vec<String> = map.keys().take(MAX_LABEL_SERIES / 2).cloned().collect();
+            for k in victims {
+                map.remove(&k);
+            }
+        }
+    }
+
     fn increment_map(map: &std::sync::Mutex<std::collections::HashMap<String, u64>>, key: &str) {
-        map.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).and_modify(|v| *v += 1).or_insert(1);
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(key) {
+            Self::cap_map(&mut map);
+        }
+        map.entry(key.to_string()).and_modify(|v| *v += 1).or_insert(1);
     }
 
     pub fn record_http_request(&self, method: &str, path: &str, status: u16) {
@@ -267,8 +312,11 @@ impl Metrics {
     // ---- Phase 5 observability (spec §14) --------------------------------
 
     fn add_map(map: &std::sync::Mutex<std::collections::HashMap<String, u64>>, key: &str, amount: u64) {
-        map.lock().unwrap_or_else(|e| e.into_inner())
-            .entry(key.to_string())
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(key) {
+            Self::cap_map(&mut map);
+        }
+        map.entry(key.to_string())
             .and_modify(|v| *v = v.saturating_add(amount))
             .or_insert(amount);
     }
@@ -293,6 +341,9 @@ impl Metrics {
         self.http_upstream_latency_ms_count.fetch_add(1, Ordering::Relaxed);
         let key = format!("provider=\"{}\",model=\"{}\"", provider, model);
         let mut map = self.http_upstream_latency_by_model.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&key) {
+            Self::cap_map(&mut map);
+        }
         let entry = map.entry(key).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(ms);
         entry.1 = entry.1.saturating_add(1);
@@ -324,6 +375,35 @@ impl Metrics {
     pub fn record_key_usage(&self, key_id: &str) {
         let key = format!("key_id=\"{}\"", key_id);
         Self::increment_map(&self.key_usage_total, &key);
+    }
+
+    pub fn observe_prompt_bytes(&self, provider: &str, model: &str, bytes: u64) {
+        let key = format!("provider=\"{}\",model=\"{}\"", provider, model);
+        Self::add_map(&self.prompt_bytes_total, &key, bytes);
+        Self::increment_map(&self.prompt_requests_total, &key);
+    }
+
+    pub fn record_response_tokens(&self, provider: &str, model: &str, direction: &str, tokens: u64) {
+        let key = format!("provider=\"{}\",model=\"{}\",direction=\"{}\"", provider, model, direction);
+        Self::add_map(&self.response_tokens_total, &key, tokens);
+    }
+
+    pub fn record_provider_spawn(&self, provider: &str, model: &str) {
+        let key = format!("provider=\"{}\",model=\"{}\"", provider, model);
+        Self::increment_map(&self.provider_spawns_total, &key);
+    }
+
+    pub fn record_failover(&self, provider: &str, from_model: &str, to_model: &str, reason: &str) {
+        let key = format!(
+            "provider=\"{}\",from_model=\"{}\",to_model=\"{}\",reason=\"{}\"",
+            provider, from_model, to_model, reason
+        );
+        Self::increment_map(&self.failover_total, &key);
+    }
+
+    pub fn record_quota_cooldown_event(&self, provider: &str, model: &str, state: &str) {
+        let key = format!("provider=\"{}\",model=\"{}\",state=\"{}\"", provider, model, state);
+        Self::increment_map(&self.quota_cooldown_events_total, &key);
     }
 
     pub fn record_proxy_selected(&self, provider: &str, proxy: &str, strategy: &str) {
@@ -478,6 +558,12 @@ impl Metrics {
         out.push_str(&self.render_map_metrics("agentgate_quota_bytes_total", &self.quota_bytes_total));
         out.push_str(&self.render_map_metrics("agentgate_quota_denied_total", &self.quota_denied_total));
         out.push_str(&self.render_map_metrics("agentgate_key_usage_total", &self.key_usage_total));
+        out.push_str(&self.render_map_metrics("agentgate_prompt_bytes_total", &self.prompt_bytes_total));
+        out.push_str(&self.render_map_metrics("agentgate_prompt_requests_total", &self.prompt_requests_total));
+        out.push_str(&self.render_map_metrics("agentgate_response_tokens_total", &self.response_tokens_total));
+        out.push_str(&self.render_map_metrics("agentgate_provider_spawns_total", &self.provider_spawns_total));
+        out.push_str(&self.render_map_metrics("agentgate_failover_total", &self.failover_total));
+        out.push_str(&self.render_map_metrics("agentgate_quota_cooldown_events_total", &self.quota_cooldown_events_total));
         out.push_str(&self.render_map_metrics("agentgate_proxy_selected_total", &self.proxy_selected_total));
         out.push_str(&self.render_map_metrics("agentgate_proxy_errors_total", &self.proxy_errors_total));
         out.push_str(&self.render_map_metrics("agentgate_lb_selection_total", &self.lb_selection_total));
