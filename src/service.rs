@@ -2913,6 +2913,12 @@ impl ServiceRegistry {
                     let can_failover = !failed_over_to_9router
                         && !had_meaningful_output.load(Ordering::Relaxed)
                         && is_opencode_quota_failover_candidate(&provider_id, &model);
+                    // FIX-QUOTA-FAILOVER-ON-OUTPUT: a quota/free-limit error means the
+                    // model is exhausted regardless of partial output already streamed,
+                    // so the quota failover must run even when meaningful output exists.
+                    // (The native path already fails over without this gate.)
+                    let can_failover_quota = !failed_over_to_9router
+                        && is_opencode_quota_failover_candidate(&provider_id, &model);
                     let can_transient_retry = transient_retries < 1
                         && !had_meaningful_output.load(Ordering::Relaxed);
                     let forwarder = tokio::spawn(async move {
@@ -2928,19 +2934,17 @@ impl ServiceRegistry {
                                             had_output.store(true, Ordering::Relaxed);
                                         }
                                         RunEvent::Error { message, .. } => {
-                                            if !had_output.load(Ordering::Relaxed) {
-                                                if can_failover && is_unavailable_error(message) {
-                                                    suppressed_retry_error = Some(message.clone());
-                                                    continue; // don't forward; let caller failover (unavailable)
-                                                }
-                                                if can_failover && is_quota_error(message) {
-                                                    suppressed_retry_error = Some(message.clone());
-                                                    continue; // don't forward; let caller failover
-                                                }
-                                                if can_transient_retry && is_transient_bridge_error(message) {
-                                                    suppressed_retry_error = Some(message.clone());
-                                                    continue; // don't forward; let caller retry
-                                                }
+                                            if can_failover && is_unavailable_error(message) {
+                                                suppressed_retry_error = Some(message.clone());
+                                                continue; // don't forward; let caller failover (unavailable)
+                                            }
+                                            if can_failover_quota && is_quota_error(message) {
+                                                suppressed_retry_error = Some(message.clone());
+                                                continue; // don't forward; let caller failover (quota)
+                                            }
+                                            if !had_output.load(Ordering::Relaxed) && can_transient_retry && is_transient_bridge_error(message) {
+                                                suppressed_retry_error = Some(message.clone());
+                                                continue; // don't forward; let caller retry
                                             }
                                         }
                                         _ => {}
@@ -3034,7 +3038,6 @@ impl ServiceRegistry {
                         }
                         let quota = is_quota_error(&err_str)
                             && !failed_over_to_9router
-                            && !had_meaningful_output.load(Ordering::Relaxed)
                             && is_opencode_quota_failover_candidate(&provider_id, &model);
                         if quota {
                             failed_over_to_9router = true;
