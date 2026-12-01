@@ -118,7 +118,7 @@ impl ReasoningParser {
         }
         let line = normalize_line_endings(line);
         let line = line.trim_end_matches(['\r', '\n']).trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with("[assistant tool_call") || line.starts_with("[tool result") {
             return Vec::new();
         }
 
