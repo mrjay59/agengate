@@ -11,6 +11,87 @@ use std::collections::HashMap;
 /// Maximum accepted stdout line (4 MiB).
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+fn is_tool_trace_marker(line: &str) -> bool {
+    let t = line.trim_start();
+    (t.starts_with("[assistant tool_call") || t.starts_with("[tool_call ") || t.starts_with("[tool call"))
+        && t.contains("id=")
+        || (t.starts_with("[tool result") || t.starts_with("[tool_result"))
+            && (t.contains("id=") || t.contains("name="))
+}
+
+fn is_tool_trace_boundary(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("[user]")
+        || t.starts_with("[assistant]")
+        || t.starts_with("[system]")
+        || is_tool_trace_marker(t)
+}
+
+/// Strip leaked tool-trace blocks from model text.
+/// Removes trace marker lines and their payload. Stops payload skipping at the next
+/// trace marker, role boundary, or when prose-like text appears after payload.
+fn scrub_tool_trace_text(text: &str) -> String {
+    if !text.contains("[tool_call")
+        && !text.contains("[assistant tool_call")
+        && !text.contains("[tool result")
+        && !text.contains("[tool_result")
+        && !text.contains("[tool call")
+    {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_end_matches(['\n', '\r']).trim();
+        if is_tool_trace_marker(trimmed) {
+            i += 1;
+            while i < lines.len() {
+                let p = lines[i];
+                let pt = p.trim_end_matches(['\n', '\r']).trim();
+                if is_tool_trace_boundary(pt) {
+                    break;
+                }
+                if !pt.is_empty()
+                    && pt.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false)
+                    && pt.contains(' ')
+                    && !pt.starts_with('{')
+                    && !pt.starts_with('[')
+                    && !pt.starts_with('<')
+                    && !pt.starts_with('/')
+                    && !pt.starts_with('*')
+                    && !pt.starts_with('#')
+                    && !pt.starts_with("```")
+                {
+                    let prev_empty = i > 0
+                        && lines[i - 1]
+                            .trim_end_matches(['\n', '\r'])
+                            .trim()
+                            .is_empty();
+                    let looks_like_sentence = pt.ends_with('.')
+                        || pt.ends_with(':')
+                        || pt.ends_with('?')
+                        || pt.starts_with("Let ")
+                        || pt.starts_with("Now ")
+                        || pt.starts_with("I ")
+                        || pt.starts_with("The ")
+                        || pt.starts_with("Here ")
+                        || pt.starts_with("That");
+                    if prev_empty || looks_like_sentence {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push_str(line);
+        i += 1;
+    }
+    out
+}
+
 /// Parser for reasoning from CLI output.
 pub struct ReasoningParser {
     current_block: u32,
@@ -118,7 +199,7 @@ impl ReasoningParser {
         }
         let line = normalize_line_endings(line);
         let line = line.trim_end_matches(['\r', '\n']).trim();
-        if line.is_empty() || line.starts_with("[assistant tool_call") || line.starts_with("[tool result") {
+        if line.is_empty() || is_tool_trace_marker(line) {
             return Vec::new();
         }
 
@@ -158,9 +239,10 @@ impl ReasoningParser {
         // Preserve line boundaries for plain-text CLI output (`ollama run`,
         // `gemini generate`, …). Without the trailing newline, consecutive
         // stdout lines would be concatenated into a single run-on paragraph.
-        events.push(RunEvent::Text {
-            text: format!("{}\n", line),
-        });
+        let text = scrub_tool_trace_text(&format!("{}\n", line));
+        if !text.is_empty() {
+            events.push(RunEvent::Text { text });
+        }
         events
     }
 
@@ -227,12 +309,13 @@ impl ReasoningParser {
                         if text.is_empty() {
                             return Vec::new();
                         }
+                        let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                        if text.is_empty() {
+                            return Vec::new();
+                        }
                         self.current_block = block;
                         let mut events = self.ensure_reasoning_start(ReasoningKind::Summary);
-                        events.push(RunEvent::ReasoningDelta {
-                            block,
-                            text: normalize_line_endings(text),
-                        });
+                        events.push(RunEvent::ReasoningDelta { block, text });
                         events
                     }
                     // Signatures/ciphertext are never forwarded (RS-S5).
@@ -242,10 +325,12 @@ impl ReasoningParser {
                         if text.is_empty() {
                             return Vec::new();
                         }
+                        let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                        if text.is_empty() {
+                            return Vec::new();
+                        }
                         let mut events = self.end_reasoning();
-                        events.push(RunEvent::Text {
-                            text: normalize_line_endings(text),
-                        });
+                        events.push(RunEvent::Text { text });
                         events
                     }
                     _ => Vec::new(),
@@ -271,12 +356,13 @@ impl ReasoningParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                if text.is_empty() {
+                    return Vec::new();
+                }
                 self.current_block = block;
                 let mut events = self.ensure_reasoning_start(ReasoningKind::Raw);
-                events.push(RunEvent::ReasoningDelta {
-                    block,
-                    text: normalize_line_endings(text),
-                });
+                events.push(RunEvent::ReasoningDelta { block, text });
                 events
             }
             // Gemini: a `message` carries assistant text.
@@ -290,10 +376,12 @@ impl ReasoningParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                if text.is_empty() {
+                    return Vec::new();
+                }
                 let mut events = self.end_reasoning();
-                events.push(RunEvent::Text {
-                    text: normalize_line_endings(text),
-                });
+                events.push(RunEvent::Text { text });
                 events
             }
             // OpenCode/flint: `{"type":"text","part":{"type":"text","text":"..."}}`.
@@ -310,10 +398,12 @@ impl ReasoningParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                if text.is_empty() {
+                    return Vec::new();
+                }
                 let mut events = self.end_reasoning();
-                events.push(RunEvent::Text {
-                    text: normalize_line_endings(text),
-                });
+                events.push(RunEvent::Text { text });
                 events
             }
             // OpenCode/flint: `{"type":"reasoning","part":{"type":"reasoning","text":"..."}}`.
@@ -329,12 +419,13 @@ impl ReasoningParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                if text.is_empty() {
+                    return Vec::new();
+                }
                 self.current_block = block;
                 let mut events = self.ensure_reasoning_start(ReasoningKind::Summary);
-                events.push(RunEvent::ReasoningDelta {
-                    block,
-                    text: normalize_line_endings(text),
-                });
+                events.push(RunEvent::ReasoningDelta { block, text });
                 events
             }
             // emits `{"type":"error","error":{"type":"provider.free-limit",
@@ -430,10 +521,12 @@ impl ReasoningParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                let text = scrub_tool_trace_text(&normalize_line_endings(text));
+                if text.is_empty() {
+                    return Vec::new();
+                }
                 let mut events = self.end_reasoning();
-                events.push(RunEvent::Text {
-                    text: normalize_line_endings(text),
-                });
+                events.push(RunEvent::Text { text });
                 events
             }
             "tool_calls" | "tool" | "tool_use" => {
@@ -795,6 +888,27 @@ mod tests {
 
         let result = p.resolve_tool_name("read");
         assert_eq!(result, "Read", "non-identity mapping should preserve client casing");
+    }
+
+    #[test]
+    fn tool_trace_markers_are_scrubbed_from_text() {
+        let mut p = ReasoningParser::new();
+        // Raw line marker (no assistant prefix) should be dropped
+        assert!(p.parse_line("[tool_call id=call-1 name=Read]").is_empty());
+        assert!(p.parse_line(r#"{"file_path":"C:\\tmp\\a.txt"}"#).is_empty() || !p.parse_line(r#"{"file_path":"C:\\tmp\\a.txt"}"#).iter().any(|e| matches!(e, RunEvent::Text { text } if text.contains("tool_call"))));
+        // Assistant-prefixed marker
+        let mut p2 = ReasoningParser::new();
+        assert!(p2.parse_line("[assistant tool_call id=call-1 name=Read]").is_empty());
+        assert!(p2.parse_line("[tool result id=call-1 name=Read]").is_empty());
+        // Markers embedded in JSON text event should be scrubbed
+        let mut p3 = ReasoningParser::new();
+        let leaked = "before\n[tool_call id=call-1 name=Read]\n{\"file_path\":\"x\"}\n[tool result id=call-1 name=Read]\nok\nNow let me check the file.";
+        let line = format!("{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":{}}}}}", serde_json::to_string(leaked).unwrap());
+        let out = p3.parse_line(&line);
+        let combined: String = out.iter().filter_map(|e| match e { RunEvent::Text { text } => Some(text.as_str()), _ => None }).collect();
+        assert!(!combined.contains("[tool_call"), "leaked tool_call marker: {combined}");
+        assert!(!combined.contains("[tool result"), "leaked tool result marker: {combined}");
+        assert!(combined.contains("Now let me check the file."), "lost prose: {combined}");
     }
 }
 
