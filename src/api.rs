@@ -451,7 +451,12 @@ async fn chat_completions(
             .map(|tools| tools.iter().map(|t| t.function.name.clone()).collect())
             .unwrap_or_default();
         let allow_unregistered_tools = registry.bridge_config.emit_unregistered_tools;
-        let priority_tool_prefixes = registry.bridge_config.limits.priority_tool_prefixes.clone();
+        let mut priority_tool_prefixes = registry.bridge_config.limits.priority_tool_prefixes.clone();
+        for p in &registry.limits.priority_tool_prefixes {
+            if !priority_tool_prefixes.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                priority_tool_prefixes.push(p.clone());
+            }
+        }
         let registry_clone = registry.clone();
         let (mut events, session_tool_names) = registry_clone
             .stream_run_events(&provider_id, request)
