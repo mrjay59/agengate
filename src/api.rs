@@ -186,10 +186,14 @@ struct ChunkContext {
     /// Tool names registered in the bridge session for this run (client tools + builtins).
     /// Used as an additional allowlist source for emit filtering.
     session_tool_names: Vec<String>,
+    /// Priority tool prefixes (e.g. "team_", "aionui-team") that are always
+    /// treated as client-forwardable even if missing from tool_names/session_tool_names.
+    /// Prevents false "unregistered host/local MCP" skips for injected priority tools.
+    priority_tool_prefixes: Vec<String>,
 }
 
 impl ChunkContext {
-    fn new(model: &str, tool_names: Vec<String>, allow_unregistered_tools: bool, session_tool_names: Vec<String>) -> Self {
+    fn new(model: &str, tool_names: Vec<String>, allow_unregistered_tools: bool, session_tool_names: Vec<String>, priority_tool_prefixes: Vec<String>) -> Self {
         Self {
             id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             created: chrono::Utc::now().timestamp(),
@@ -197,6 +201,7 @@ impl ChunkContext {
             tool_names,
             allow_unregistered_tools,
             session_tool_names,
+            priority_tool_prefixes,
         }
     }
 
@@ -442,11 +447,12 @@ async fn chat_completions(
             .map(|tools| tools.iter().map(|t| t.function.name.clone()).collect())
             .unwrap_or_default();
         let allow_unregistered_tools = registry.bridge_config.emit_unregistered_tools;
+        let priority_tool_prefixes = registry.bridge_config.limits.priority_tool_prefixes.clone();
         let registry_clone = registry.clone();
         let (mut events, session_tool_names) = registry_clone
             .stream_run_events(&provider_id, request)
             .await;
-        let ctx = ChunkContext::new(&resolved_model, client_tool_names, allow_unregistered_tools, session_tool_names);
+        let ctx = ChunkContext::new(&resolved_model, client_tool_names, allow_unregistered_tools, session_tool_names, priority_tool_prefixes);
         let activity_via_reasoning = reasoning_cfg.activity_via_reasoning;
         let response_cfg = reasoning_cfg.clone();
         let stream_run_id = run_id_for_stream.take().unwrap_or_default();
@@ -1094,6 +1100,10 @@ async fn emit_event(
                     }
                 }
                 let registered = registered || emitted_name != name;
+                let registered = registered || ctx.priority_tool_prefixes.iter().any(|p| {
+                    let p = p.to_ascii_lowercase();
+                    normalized == p || normalized.starts_with(&p)
+                });
                 let blocked_builtin = matches!(normalized.as_str(),
                     "execute" | "bash" | "shell" | "write" | "read" | "edit" | "patch" | "list" | "glob"
                 );
