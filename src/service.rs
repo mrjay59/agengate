@@ -1633,7 +1633,8 @@ impl ServiceRegistry {
         const MAX_QUOTA_RETRIES: u32 = 3;
         let mut attempt: u32 = 0;
         let mut request = request;
-        let mut failed_over_to_9router = false;
+        let mut quota_failover_attempts: u32 = 0;
+        const MAX_QUOTA_FAILOVERS: u32 = 5;
         // FIX-QUOTA-NO-SPAWN: reroute quota-disabled/free opencode models first;
         // fail fast only when final target is quota-disabled or pool is exhausted.
         if provider_id == "opencode" {
@@ -1670,9 +1671,9 @@ impl ServiceRegistry {
             .await;
             match call {
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
-                    if is_unavailable_error(e) && !failed_over_to_9router && is_opencode_quota_failover_candidate(&provider_id, &model) =>
+                    if is_unavailable_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) =>
                 {
-                    failed_over_to_9router = true;
+                    quota_failover_attempts += 1;
                     let from_model = model.clone();
                     // FIX-FAILOVER-UNAVAILABLE: do NOT mark quota-disabled — this is
                     // an availability error, not account exhaustion. Briefly cool the
@@ -1696,9 +1697,9 @@ impl ServiceRegistry {
                     continue;
                 }
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
-                    if is_quota_error(e) && !failed_over_to_9router && is_opencode_quota_failover_candidate(&provider_id, &model) =>
+                    if is_quota_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) =>
                 {
-                    failed_over_to_9router = true;
+                    quota_failover_attempts += 1;
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(&provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id).await;
@@ -2136,7 +2137,8 @@ impl ServiceRegistry {
         // responses on the bridge path too (native path is handled above).
         const MAX_QUOTA_RETRIES: u32 = 3;
         let mut quota_attempt: u32 = 0;
-        let mut failed_over_to_9router = false;
+        let mut quota_failover_attempts: u32 = 0;
+        const MAX_QUOTA_FAILOVERS: u32 = 5;
         let mut effective_timeout = effective_timeout;
         let mut response: Result<crate::provider::ProviderResponse, anyhow::Error>;
         loop {
@@ -2207,8 +2209,8 @@ impl ServiceRegistry {
                 _ => None,
             };
             if let Some(qe) = quota_err {
-                if !failed_over_to_9router && is_opencode_quota_failover_candidate(provider_id, &model) {
-                    failed_over_to_9router = true;
+                if quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(provider_id, &model) {
+                    quota_failover_attempts += 1;
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, provider_id).await;
@@ -2804,7 +2806,8 @@ impl ServiceRegistry {
             tokio::spawn(async move {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 let had_meaningful_output = Arc::new(AtomicBool::new(false));
-                let mut failed_over_to_9router = false;
+                let mut quota_failover_attempts: u32 = 0;
+        const MAX_QUOTA_FAILOVERS: u32 = 5;
                 let mut transient_retries: u32 = 0;
                 let mut model = model;
                 let mut req = req;
@@ -2910,14 +2913,14 @@ impl ServiceRegistry {
                     let had_output = had_meaningful_output.clone();
                     let failover_capture: Arc<tokio::sync::Mutex<Option<String>>> = Arc::new(tokio::sync::Mutex::new(None));
                     let failover_capture_fw = failover_capture.clone();
-                    let can_failover = !failed_over_to_9router
+                    let can_failover = quota_failover_attempts < MAX_QUOTA_FAILOVERS
                         && !had_meaningful_output.load(Ordering::Relaxed)
                         && is_opencode_quota_failover_candidate(&provider_id, &model);
                     // FIX-QUOTA-FAILOVER-ON-OUTPUT: a quota/free-limit error means the
                     // model is exhausted regardless of partial output already streamed,
                     // so the quota failover must run even when meaningful output exists.
                     // (The native path already fails over without this gate.)
-                    let can_failover_quota = !failed_over_to_9router
+                    let can_failover_quota = quota_failover_attempts < MAX_QUOTA_FAILOVERS
                         && is_opencode_quota_failover_candidate(&provider_id, &model);
                     // FIX-INVALID-OUTPUT-FAILOVER: 9router intermittently emits
                     // non-string delta.content mid-stream; suppress it so the
@@ -3050,10 +3053,10 @@ impl ServiceRegistry {
                             break;
                         }
                         let quota = is_quota_error(&err_str)
-                            && !failed_over_to_9router
+                            && quota_failover_attempts < MAX_QUOTA_FAILOVERS
                             && is_opencode_quota_failover_candidate(&provider_id, &model);
                         if quota {
-                            failed_over_to_9router = true;
+                            quota_failover_attempts += 1;
                             let from_model = model.clone();
                             // Mark model as quota-disabled until next UTC day
                             {
@@ -3128,11 +3131,11 @@ impl ServiceRegistry {
                         // FIX-FAILOVER-UNAVAILABLE: handle "model is unavailable" errors
                         // without marking quota-disabled (availability != quota).
                         let unavailable = is_unavailable_error(&err_str)
-                            && !failed_over_to_9router
+                            && quota_failover_attempts < MAX_QUOTA_FAILOVERS
                             && !had_meaningful_output.load(Ordering::Relaxed)
                             && is_opencode_quota_failover_candidate(&provider_id, &model);
                         if unavailable {
-                            failed_over_to_9router = true;
+                            quota_failover_attempts += 1;
                             let from_model = model.clone();
                             // Cool down briefly in LB, do NOT mark quota-disabled.
                             crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
@@ -3234,10 +3237,10 @@ impl ServiceRegistry {
                             retry_class,
                             crate::transport::TransportErrorClass::InvalidOutput,
                         )
-                        && !failed_over_to_9router
+                        && quota_failover_attempts < MAX_QUOTA_FAILOVERS
                         && is_opencode_quota_failover_candidate(&provider_id, &model);
                         if invalid_output_failover {
-                            failed_over_to_9router = true;
+                            quota_failover_attempts += 1;
                             let from_model = model.clone();
                             crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
