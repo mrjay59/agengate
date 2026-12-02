@@ -424,6 +424,8 @@ async fn chat_completions(
         crate::run::Classified::NewChatOnly => "chat_only",
     };
     crate::metrics::init_metrics().mark_run_started();
+    let input_msg_count = request.messages.len();
+    let input_tool_count = request.tools.as_ref().map(|t| t.len()).unwrap_or(0);
     info!(
         event = "run.start",
         run_id = %run_id,
@@ -431,7 +433,9 @@ async fn chat_completions(
         model = %resolved_model,
         original_model = %request.model,
         mode = %mode,
-        tools = request.tools.as_ref().map(|t| t.len()).unwrap_or(0)
+        tools = input_tool_count,
+        messages = input_msg_count,
+        input_bytes = content_in_bytes
     );
     let mut run_id_for_stream = Some(run_id.clone());
     let resume_mode = match mode {
@@ -680,7 +684,7 @@ async fn chat_completions(
             if terminated_by_error {
                 record_stream_usage!(usage_error.take().or_else(|| Some("stream_timeout".to_string())));
                 crate::metrics::init_metrics().mark_run_ended();
-                info!(event = "run.end", run_id = %stream_run_id, tool_calls = tool_calls_finished, terminated_by_error = true);
+                info!(event = "run.end", run_id = %stream_run_id, tool_calls = tool_calls_finished, terminated_by_error = true, prompt_tokens = usage_in, completion_tokens = usage_out, input_bytes = usage_in_bytes, output_bytes = usage_out_bytes);
                 return;
             }
 
@@ -708,7 +712,7 @@ async fn chat_completions(
                 .await;
             record_stream_usage!(usage_error.take());
             crate::metrics::init_metrics().mark_run_ended();
-            info!(event = "run.end", run_id = %stream_run_id, tool_calls = tool_calls_finished);
+            info!(event = "run.end", run_id = %stream_run_id, tool_calls = tool_calls_finished, prompt_tokens = usage_in, completion_tokens = usage_out, input_bytes = usage_in_bytes, output_bytes = usage_out_bytes);
         });
 
         let stream = ReceiverStream::new(rx);
@@ -787,6 +791,10 @@ async fn chat_completions(
         // Capture routed model BEFORE response is moved
         let routed_model = response.model.clone();
         let upstream_usage = response.usage.clone().unwrap_or_default();
+        let has_tool_calls = response.choices.first()
+            .and_then(|c| c.message.tool_calls.as_ref())
+            .map(|t| !t.is_empty())
+            .unwrap_or(false);
         let value = apply_non_stream_format(response, format, &reasoning_cfg);
         // FIX-QUOTA-ACCOUNTING: upstream usage wins; fall back to a chars/4
         // estimator and flag it so reports can distinguish the two.
@@ -805,6 +813,7 @@ async fn chat_completions(
             content_in_bytes, content_out_bytes, false,
         );
         crate::metrics::init_metrics().mark_run_ended();
+        info!(event = "run.end", run_id = %run_id, tool_calls = has_tool_calls, prompt_tokens = input_tokens, completion_tokens = output_tokens, input_bytes = content_in_bytes, output_bytes = content_out_bytes, estimated = estimated);
         let mut res = Json(value).into_response();
         res.headers_mut().insert(
             axum::http::header::HeaderName::from_static("x-agentgate-run"),
