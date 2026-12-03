@@ -1170,10 +1170,20 @@ use crate::bridge::BridgeClient;
 /// Maximum time to wait for a CLI turn before killing the bridge session.
 /// Default: 120s (reduced from 300s to fail faster on free-tier quota issues).
 /// Override with `AGENTGATE_BRIDGE_TIMEOUT_SECS`.
+static BRIDGE_TURN_TIMEOUT_SECS_OVERRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+pub fn set_bridge_turn_timeout_secs(secs: u64) {
+    if secs > 0 {
+        let _ = BRIDGE_TURN_TIMEOUT_SECS_OVERRIDE.set(secs);
+    }
+}
+
 pub fn bridge_turn_timeout() -> std::time::Duration {
     let secs = std::env::var("AGENTGATE_BRIDGE_TIMEOUT_SECS")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .or_else(|| BRIDGE_TURN_TIMEOUT_SECS_OVERRIDE.get().copied())
         .unwrap_or(120u64);
     std::time::Duration::from_secs(secs)
 }

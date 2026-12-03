@@ -530,10 +530,15 @@ pub struct DefaultsConfig {
     /// overrides this value when set.
     #[serde(default = "default_stream_idle_timeout")]
     pub stream_idle_timeout_secs: u64,
+    /// Bridge turn timeout for opencode CLI turns. Env `AGENTGATE_BRIDGE_TIMEOUT_SECS`
+    /// overrides this value when set.
+    #[serde(default = "default_bridge_turn_timeout")]
+    pub bridge_turn_timeout_secs: u64,
 }
 
 fn default_first_token_timeout() -> u64 { 300 }
 fn default_stream_idle_timeout() -> u64 { 300 }
+fn default_bridge_turn_timeout() -> u64 { 300 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReasoningConfig {

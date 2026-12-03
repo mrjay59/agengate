@@ -1061,36 +1061,37 @@ impl OpenCodeSession {
             (mcp, mcp_servers)
         };
 
-        if passthrough_host_mcp {
-            let merged = Self::merge_host_mcp_servers(&mut mcp_config, &mut mcp_servers_config, passthrough_mcp_allowlist, passthrough_mcp_denylist);
-            if merged > 0 {
-                tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, merged, "Host MCP passthrough enabled (minimal config)");
-            }
-        }
-        if allow_client_mcp {
-            let merged = Self::merge_client_mcp_servers(&mut mcp_config, &mut mcp_servers_config, client_mcp_servers);
-            if merged > 0 {
-                tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, merged, "Client MCP passthrough enabled (minimal config)");
-            }
+        // FIX-TOOMANY-TOOLS: on strict free upstreams (e.g. 9router/free-forever),
+        // every exposed tool counts toward the provider limit. Merging host/client MCP
+        // passthrough inflates tool count beyond max_inject and causes 400 too_many_tools.
+        // Skip passthrough in minimal/free config by default.
+        if passthrough_host_mcp || allow_client_mcp {
+            tracing::info!(
+                target: "agentgate.bridge.opencode.config",
+                session_id = %session_id,
+                passthrough_host_mcp,
+                allow_client_mcp,
+                "Skipped host/client MCP passthrough in minimal free-model config to avoid too_many_tools"
+            );
         }
 
-        // FIX-TOOL-EXEC: free models previously received NO tool block at all,
-        // so opencode's built-in `execute`/`bash` stayed active and competed with
-        // the bridged MCP tool. A minimal `tools` block (no permission block —
-        // permission denials are what trigger provider.free-limit) disables the
-        // conflicting built-ins (`bash`, `execute`, `shell`) so the model is
-        // forced to use the bridged MCP tools (registered under their original
-        // client names, e.g. `execCommand`), which no longer collide with the
-        // built-in `bash`.
+        // FIX-TOOMANY-TOOLS: disable overlapping OpenCode built-ins in free mode.
+        // Tools-only (NO permission block) - permission denials can trigger provider.free-limit.
+        // Keep only the agentgate MCP shim tools visible to the model.
+        let mut tools_map = serde_json::Map::new();
+        for tool in [
+            "bash", "write", "read", "patch", "glob", "list", "execute", "edit",
+            "grep", "webfetch", "todowrite", "todoread", "task", "skill", "question", "lsp",
+            "opencode_list_mcp_resources", "list_mcp_resources", "shell", "ls", "cat", "find",
+        ] {
+            tools_map.insert(tool.to_string(), serde_json::Value::Bool(false));
+        }
+
         let config = serde_json::json!({
             "$schema": "https://opencode.ai/config.json",
             "mcp": mcp_config,
             "mcpServers": mcp_servers_config,
-            "tools": {
-                "execute": false,
-                "bash": false,
-                "shell": false
-            }
+            "tools": tools_map
         });
 
         config.to_string()

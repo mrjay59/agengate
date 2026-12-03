@@ -382,7 +382,15 @@ impl ServiceRegistry {
                     .unwrap_or(if defaults.stream_idle_timeout_secs == 0 { 300 } else { defaults.stream_idle_timeout_secs })
             ),
             request_timeout: Duration::from_secs(600),
-            turn_timeout: Duration::from_secs(120),
+            turn_timeout: {
+                let secs = std::env::var("AGENTGATE_BRIDGE_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or(if defaults.bridge_turn_timeout_secs == 0 { 300 } else { defaults.bridge_turn_timeout_secs });
+                crate::provider::set_bridge_turn_timeout_secs(secs);
+                Duration::from_secs(secs)
+            },
             timeout_retry_backoff_ms: vec![50, 100, 200, 400, 800],
             model_cache: RwLock::new(HashMap::new()),
             model_negative_cache: RwLock::new(HashMap::new()),
