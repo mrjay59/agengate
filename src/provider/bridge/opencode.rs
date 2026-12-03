@@ -1083,6 +1083,11 @@ impl OpenCodeSession {
             "bash", "write", "read", "patch", "glob", "list", "execute", "edit",
             "grep", "webfetch", "todowrite", "todoread", "task", "skill", "question", "lsp",
             "opencode_list_mcp_resources", "list_mcp_resources", "shell", "ls", "cat", "find",
+            // OpenCode 2.x internal tools that leak into model context and cause unregistered tool loops
+            "opencode_read_mcp_resource", "opencode_models", "opencode_session_move",
+            "opencode_session_rename", "opencode_worktree_create", "opencode_worktree_list",
+            "opencode_worktree_remove", "read_mcp_resource", "models",
+            "session_move", "session_rename", "worktree_create", "worktree_list", "worktree_remove",
         ] {
             tools_map.insert(tool.to_string(), serde_json::Value::Bool(false));
         }
