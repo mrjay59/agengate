@@ -1642,7 +1642,7 @@ impl ServiceRegistry {
         let mut attempt: u32 = 0;
         let mut request = request;
         let mut quota_failover_attempts: u32 = 0;
-        const MAX_QUOTA_FAILOVERS: u32 = 5;
+        const MAX_QUOTA_FAILOVERS: u32 = 1;
         // FIX-QUOTA-NO-SPAWN: reroute quota-disabled/free opencode models first;
         // fail fast only when final target is quota-disabled or pool is exhausted.
         if provider_id == "opencode" {
@@ -2146,7 +2146,7 @@ impl ServiceRegistry {
         const MAX_QUOTA_RETRIES: u32 = 3;
         let mut quota_attempt: u32 = 0;
         let mut quota_failover_attempts: u32 = 0;
-        const MAX_QUOTA_FAILOVERS: u32 = 5;
+        const MAX_QUOTA_FAILOVERS: u32 = 1;
         let mut effective_timeout = effective_timeout;
         let mut response: Result<crate::provider::ProviderResponse, anyhow::Error>;
         loop {
@@ -2815,7 +2815,7 @@ impl ServiceRegistry {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 let had_meaningful_output = Arc::new(AtomicBool::new(false));
                 let mut quota_failover_attempts: u32 = 0;
-        const MAX_QUOTA_FAILOVERS: u32 = 5;
+        const MAX_QUOTA_FAILOVERS: u32 = 1;
                 let mut transient_retries: u32 = 0;
                 let mut model = model;
                 let mut req = req;
