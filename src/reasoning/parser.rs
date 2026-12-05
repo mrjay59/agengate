@@ -27,6 +27,41 @@ fn is_tool_trace_boundary(line: &str) -> bool {
         || is_tool_trace_marker(t)
 }
 
+fn is_raw_tool_call_json(line: &str) -> bool {
+    let t = line.trim();
+    if !(t.starts_with('{') && t.ends_with('}')) {
+        return false;
+    }
+    // Leaked tool-call shape: {"name":"...", "parameters":{...}} (or arguments/input)
+    let has_name = t.contains("\"name\"");
+    let has_args = t.contains("\"parameters\"") || t.contains("\"arguments\"") || t.contains("\"input\"");
+    if !(has_name && has_args) {
+        return false;
+    }
+    // Extract name value heuristically and ensure it looks like a tool identifier.
+    if let Some(pos) = t.find("\"name\"") {
+        let rest = &t[pos + 6..];
+        if let Some(colon) = rest.find(':') {
+            let after = rest[colon + 1..].trim_start();
+            if let Some(q) = after.chars().next().filter(|c| *c == '"') {
+                let _ = q;
+                let val = &after[1..];
+                if let Some(endq) = val.find('"') {
+                    let name = &val[..endq];
+                    let toolish = !name.is_empty()
+                        && name.len() <= 128
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
+                    if toolish {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Fallback markers
+    t.contains("\"tool_call\"") || t.contains("\"function_call\"") || t.contains("\"type\":\"function\"") || t.contains("\"type\": \"function\"")
+}
+
 /// Strip leaked tool-trace blocks from model text.
 /// Removes trace marker lines and their payload. Stops payload skipping at the next
 /// trace marker, role boundary, or when prose-like text appears after payload.
@@ -36,6 +71,11 @@ fn scrub_tool_trace_text(text: &str) -> String {
         && !text.contains("[tool result")
         && !text.contains("[tool_result")
         && !text.contains("[tool call")
+        && !text.contains("\"name\": \"opencode_")
+        && !text.contains("\"name\":\"opencode_")
+        && !text.contains("\"parameters\"")
+        && !text.contains("\"arguments\"")
+        && !text.contains("\"input\"")
     {
         return text.to_string();
     }
@@ -84,6 +124,10 @@ fn scrub_tool_trace_text(text: &str) -> String {
                 }
                 i += 1;
             }
+            continue;
+        }
+        if is_raw_tool_call_json(trimmed) {
+            i += 1;
             continue;
         }
         out.push_str(line);

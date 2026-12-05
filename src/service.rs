@@ -1711,12 +1711,8 @@ impl ServiceRegistry {
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(&provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id).await;
-                    // Prefer another healthy free model; hard fallback only when
-                    // the pool is exhausted (spec §13.2).
-                    model = self
-                        .pick_available_free_model_for(&provider_id, request.session_id.as_deref(), "quota_exhausted", Some(&from_model))
-                        .await
-                        .unwrap_or_else(|| "opencode/9router/free-forever".to_string());
+                    // Direct single failover to 9router/free-forever (no multi-hop pool retry).
+                    model = "opencode/9router/free-forever".to_string();
                     request.model = model.clone();
                     request.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = request.session_id.clone() {
@@ -1726,7 +1722,7 @@ impl ServiceRegistry {
                         provider_id = %provider_id,
                         from_model = %from_model,
                         to_model = %model,
-                        "quota/free-limit on opencode model; failing over to 9router/free-forever"
+                        "quota/free-limit on opencode model; failing over directly to 9router/free-forever (single attempt)"
                     );
                     crate::metrics::init_metrics().record_quota_error(&provider_id, &from_model);
                     continue;
@@ -2222,10 +2218,8 @@ impl ServiceRegistry {
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, provider_id).await;
-                    model = self
-                        .pick_available_free_model_for(provider_id, req_for_provider.session_id.as_deref(), "quota_exhausted", Some(&from_model))
-                        .await
-                        .unwrap_or_else(|| "opencode/9router/free-forever".to_string());
+                    // Direct single failover to 9router/free-forever (no multi-hop pool retry).
+                    model = "opencode/9router/free-forever".to_string();
                     req_for_provider.model = model.clone();
                     req_for_provider.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = req_for_provider.session_id.clone() {
@@ -2235,7 +2229,7 @@ impl ServiceRegistry {
                         provider_id = %provider_id,
                         from_model = %from_model,
                         to_model = %model,
-                        "quota/free-limit on opencode bridge model; failing over to 9router/free-forever"
+                        "quota/free-limit on opencode bridge model; failing over directly to 9router/free-forever (single attempt)"
                     );
                     crate::metrics::init_metrics().record_quota_error(provider_id, &from_model);
                     continue;
@@ -2833,36 +2827,41 @@ impl ServiceRegistry {
                     let is_free = ml.ends_with("-free") || ml == "free" || ml.contains("free-forever") || ml.contains("free_forever");
                     if disabled || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever")) {
                         let reason = if disabled { "quota_disabled" } else { "free_policy" };
-                        // FIX-LB: use the quota-aware free pool instead of a
-                        // fixed alphabetical first pick.
-                        let mut candidates: Vec<crate::gateway::LbCandidate> = opencode_free_models.iter()
-                            .filter(|m| {
-                                let l = m.to_lowercase();
-                                (l.ends_with("-free") || l.contains("free-forever")) && !l.contains("9router/free-forever") && !l.contains("9router/free_forever")
-                            })
-                            .map(|m| crate::gateway::LbCandidate::new(m.clone(), provider_id.clone()))
-                            .collect();
-                        candidates.sort_by(|a, b| a.model.cmp(&b.model));
-                        let mut eligible = Vec::new();
-                        {
-                            let st = quota_state_clone.read().await;
-                            for candidate in candidates {
-                                if st.is_disabled(&candidate.key(), now) || candidate.model.eq_ignore_ascii_case(&model) { continue; }
-                                eligible.push(candidate);
+                        let (to, used_pool_fallback) = if disabled {
+                            // Direct single failover to 9router/free-forever when model is disabled/quota-limited.
+                            ("opencode/9router/free-forever".to_string(), true)
+                        } else {
+                            // FIX-LB: use the quota-aware free pool instead of a
+                            // fixed alphabetical first pick.
+                            let mut candidates: Vec<crate::gateway::LbCandidate> = opencode_free_models.iter()
+                                .filter(|m| {
+                                    let l = m.to_lowercase();
+                                    (l.ends_with("-free") || l.contains("free-forever")) && !l.contains("9router/free-forever") && !l.contains("9router/free_forever")
+                                })
+                                .map(|m| crate::gateway::LbCandidate::new(m.clone(), provider_id.clone()))
+                                .collect();
+                            candidates.sort_by(|a, b| a.model.cmp(&b.model));
+                            let mut eligible = Vec::new();
+                            {
+                                let st = quota_state_clone.read().await;
+                                for candidate in candidates {
+                                    if st.is_disabled(&candidate.key(), now) || candidate.model.eq_ignore_ascii_case(&model) { continue; }
+                                    eligible.push(candidate);
+                                }
                             }
-                        }
-                        let (to, used_pool_fallback) = match crate::gateway::lb::select(
-                            crate::gateway::DEFAULT_FREE_POOL,
-                            &eligible,
-                            &model,
-                            reason,
-                            req.session_id.as_deref(),
-                            None,
-                        ).await {
-                            Some(selection) => (selection.model, false),
-                            None => (crate::gateway::lb::fallback_selection(
-                                crate::gateway::DEFAULT_FREE_POOL, &model, "pool_exhausted",
-                            ).await.model, true),
+                            match crate::gateway::lb::select(
+                                crate::gateway::DEFAULT_FREE_POOL,
+                                &eligible,
+                                &model,
+                                reason,
+                                req.session_id.as_deref(),
+                                None,
+                            ).await {
+                                Some(selection) => (selection.model, false),
+                                None => (crate::gateway::lb::fallback_selection(
+                                    crate::gateway::DEFAULT_FREE_POOL, &model, "pool_exhausted",
+                                ).await.model, true),
+                            }
                         };
                         if used_pool_fallback {
                             pool_exhausted_fallback = true;
@@ -3090,31 +3089,8 @@ impl ServiceRegistry {
                             // FIX-LB: after disabling the exhausted model, try
                             // the remaining free pool before the hard fallback.
                             crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id).await;
-                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                            let mut failover_candidates: Vec<crate::gateway::LbCandidate> = opencode_free_models.iter()
-                                .filter(|m| !m.eq_ignore_ascii_case(&from_model))
-                                .map(|m| crate::gateway::LbCandidate::new(m.clone(), provider_id.clone()))
-                                .collect();
-                            let mut eligible = Vec::new();
-                            {
-                                let st = quota_state_clone.read().await;
-                                for candidate in failover_candidates.drain(..) {
-                                    if !st.is_disabled(&candidate.key(), now) { eligible.push(candidate); }
-                                }
-                            }
-                            model = match crate::gateway::lb::select(
-                                crate::gateway::DEFAULT_FREE_POOL,
-                                &eligible,
-                                &from_model,
-                                "quota_exhausted",
-                                req.session_id.as_deref(),
-                                None,
-                            ).await {
-                                Some(selection) => selection.model,
-                                None => crate::gateway::lb::fallback_selection(
-                                    crate::gateway::DEFAULT_FREE_POOL, &from_model, "pool_exhausted",
-                                ).await.model,
-                            };
+                            // Direct single failover to 9router/free-forever (no multi-hop pool retry).
+                            model = "opencode/9router/free-forever".to_string();
                             req.model = model.clone();
                             req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
