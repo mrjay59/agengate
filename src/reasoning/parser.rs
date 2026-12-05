@@ -27,39 +27,71 @@ fn is_tool_trace_boundary(line: &str) -> bool {
         || is_tool_trace_marker(t)
 }
 
+fn extract_json_tool_name(t: &str) -> Option<&str> {
+    let pos = t.find("\"name\"")?;
+    let rest = &t[pos + 6..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') { return None; }
+    let val = &after[1..];
+    let endq = val.find('"')?;
+    let name = &val[..endq];
+    let toolish = !name.is_empty()
+        && name.len() <= 128
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
+    if toolish { Some(name) } else { None }
+}
+
 fn is_raw_tool_call_json(line: &str) -> bool {
     let t = line.trim();
-    if !(t.starts_with('{') && t.ends_with('}')) {
+    let is_jsonish = (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
+    if !is_jsonish {
         return false;
     }
-    // Leaked tool-call shape: {"name":"...", "parameters":{...}} (or arguments/input)
+    let has_args = t.contains("\"parameters\"") || t.contains("\"arguments\"") || t.contains("\"input\"");
+    let has_name = t.contains("\"name\"");
+    if has_name && has_args && extract_json_tool_name(t).is_some() {
+        return true;
+    }
+    // tool_calls / function_call wrappers
+    (t.contains("\"tool_calls\"") || t.contains("\"function_call\"")) && (has_args || has_name)
+}
+
+fn is_raw_tool_call_json_start(line: &str) -> bool {
+    let t = line.trim();
+    if !(t.starts_with('{') || t.starts_with('[')) {
+        return false;
+    }
     let has_name = t.contains("\"name\"");
     let has_args = t.contains("\"parameters\"") || t.contains("\"arguments\"") || t.contains("\"input\"");
-    if !(has_name && has_args) {
-        return false;
+    if has_name && has_args && extract_json_tool_name(t).is_some() {
+        return true;
     }
-    // Extract name value heuristically and ensure it looks like a tool identifier.
-    if let Some(pos) = t.find("\"name\"") {
-        let rest = &t[pos + 6..];
-        if let Some(colon) = rest.find(':') {
-            let after = rest[colon + 1..].trim_start();
-            if let Some(q) = after.chars().next().filter(|c| *c == '"') {
-                let _ = q;
-                let val = &after[1..];
-                if let Some(endq) = val.find('"') {
-                    let name = &val[..endq];
-                    let toolish = !name.is_empty()
-                        && name.len() <= 128
-                        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
-                    if toolish {
-                        return true;
-                    }
-                }
-            }
+    // common wrapper starts
+    if t.starts_with("[{") && has_name && has_args { return true; }
+    if t.contains("\"tool_calls\"") && (t.starts_with('{') || t.starts_with('[')) { return true; }
+    false
+}
+
+fn json_brace_delta(s: &str) -> i32 {
+    let mut delta: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if in_str {
+            if esc { esc = false; continue; }
+            if ch == '\\' { esc = true; continue; }
+            if ch == '"' { in_str = false; }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '[' => delta += 1,
+            '}' | ']' => delta -= 1,
+            _ => {}
         }
     }
-    // Fallback markers
-    t.contains("\"tool_call\"") || t.contains("\"function_call\"") || t.contains("\"type\":\"function\"") || t.contains("\"type\": \"function\"")
+    delta
 }
 
 /// Strip leaked tool-trace blocks from model text.
@@ -75,7 +107,8 @@ fn scrub_tool_trace_text(text: &str) -> String {
         && !text.contains("\"name\":\"opencode_")
         && !text.contains("\"parameters\"")
         && !text.contains("\"arguments\"")
-        && !text.contains("\"input\"")
+        && !text.contains("\"tool_calls\"")
+        && !text.contains("\"function_call\"")
     {
         return text.to_string();
     }
@@ -128,6 +161,24 @@ fn scrub_tool_trace_text(text: &str) -> String {
         }
         if is_raw_tool_call_json(trimmed) {
             i += 1;
+            continue;
+        }
+        if is_raw_tool_call_json_start(trimmed) {
+            // Skip a (possibly multiline) leaked tool-call JSON blob.
+            let mut depth: i32 = 0;
+            let mut steps = 0usize;
+            while i < lines.len() && steps < 4000 {
+                let l = lines[i];
+                let lt = l.trim_end_matches(['\n', '\r']).trim();
+                depth += json_brace_delta(lt);
+                i += 1;
+                steps += 1;
+                if depth <= 0 {
+                    break;
+                }
+                // Safety: stop if we clearly hit normal prose after closing-ish noise.
+                if depth == 0 { break; }
+            }
             continue;
         }
         out.push_str(line);
