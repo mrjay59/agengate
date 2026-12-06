@@ -19,12 +19,33 @@ fn is_tool_trace_marker(line: &str) -> bool {
             && (t.contains("id=") || t.contains("name="))
 }
 
+fn is_bracket_tool_trace_line(line: &str) -> bool {
+    let t = line.trim();
+    if !t.starts_with('[') { return false; }
+    // Match lines like: [team_task_update {...}] → skipped: task review.
+    // or [tool_name {...}] -> ...
+    let Some(end) = t.find(']') else { return false; };
+    let inside = t[1..end].trim();
+    if inside.is_empty() { return false; }
+    let mut parts = inside.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    let name_ok = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
+    if !name_ok { return false; }
+    let has_json_args = rest.starts_with('{') || rest.starts_with('[') || rest.contains("\"task_id\"") || rest.contains("\"name\"");
+    let has_arrow = t[end+1..].trim_start().starts_with('→') || t[end+1..].trim_start().starts_with("->") || t[end+1..].trim_start().starts_with("skipped") || t[end+1..].trim_start().starts_with("error");
+    let known_prefix = name.starts_with("team_") || name.starts_with("opencode_") || name.starts_with("mcp__") || name.contains("tool_call") || name.contains("tool_result");
+    (known_prefix && (has_json_args || has_arrow || rest.is_empty())) || (has_json_args && has_arrow)
+}
+
 fn is_tool_trace_boundary(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("[user]")
         || t.starts_with("[assistant]")
         || t.starts_with("[system]")
         || is_tool_trace_marker(t)
+        || is_bracket_tool_trace_line(t)
 }
 
 fn extract_json_tool_name(t: &str) -> Option<&str> {
@@ -103,6 +124,11 @@ fn scrub_tool_trace_text(text: &str) -> String {
         && !text.contains("[tool result")
         && !text.contains("[tool_result")
         && !text.contains("[tool call")
+        && !text.contains("[team_")
+        && !text.contains("[opencode_")
+        && !text.contains("[mcp__")
+        && !text.contains("] →")
+        && !text.contains("] ->")
         && !text.contains("\"name\": \"opencode_")
         && !text.contains("\"name\":\"opencode_")
         && !text.contains("\"parameters\"")
@@ -118,8 +144,12 @@ fn scrub_tool_trace_text(text: &str) -> String {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_end_matches(['\n', '\r']).trim();
-        if is_tool_trace_marker(trimmed) {
+        if is_tool_trace_marker(trimmed) || is_bracket_tool_trace_line(trimmed) {
             i += 1;
+            // For bracket trace lines (single-line), don't consume following prose.
+            if is_bracket_tool_trace_line(trimmed) && !is_tool_trace_marker(trimmed) {
+                continue;
+            }
             while i < lines.len() {
                 let p = lines[i];
                 let pt = p.trim_end_matches(['\n', '\r']).trim();
