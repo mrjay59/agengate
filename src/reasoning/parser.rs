@@ -39,6 +39,32 @@ fn is_bracket_tool_trace_line(line: &str) -> bool {
     (known_prefix && (has_json_args || has_arrow || rest.is_empty())) || (has_json_args && has_arrow)
 }
 
+fn is_textual_tool_leak_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() { return false; }
+    // Gemini/code-exec style
+    if t.contains("default_api.") && (t.contains("print(") || t.starts_with("print(") || t.starts_with("default_api.")) {
+        return true;
+    }
+    // tool_code / tool_call textual markers
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("tool_code:") || lower.starts_with("tool_call:") || lower.starts_with("function_call:") {
+        return true;
+    }
+    // XML-ish tool blocks emitted as text
+    if lower.starts_with("<tool_call") || lower.starts_with("</tool_call")
+        || lower.starts_with("<function_call") || lower.starts_with("</function_call")
+        || lower.starts_with("<tool_code") || lower.starts_with("</tool_code")
+        || lower.starts_with("<tool_result") || lower.starts_with("</tool_result") {
+        return true;
+    }
+    // ReAct-style leaked tool intent
+    if (lower.starts_with("action:") || lower.starts_with("action input:")) && (t.contains('{') || t.contains("default_api.") || lower.contains("tool")) {
+        return true;
+    }
+    false
+}
+
 fn is_tool_trace_boundary(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("[user]")
@@ -46,6 +72,8 @@ fn is_tool_trace_boundary(line: &str) -> bool {
         || t.starts_with("[system]")
         || is_tool_trace_marker(t)
         || is_bracket_tool_trace_line(t)
+        || is_textual_tool_leak_line(t)
+        || is_raw_tool_call_json_start(t)
 }
 
 fn extract_json_tool_name(t: &str) -> Option<&str> {
@@ -69,6 +97,13 @@ fn is_raw_tool_call_json(line: &str) -> bool {
     if !is_jsonish {
         return false;
     }
+    // Gemini/code-exec style leaked tool call: [{"tool_code":"print(default_api...)"}]
+    if t.contains("\"tool_code\"") {
+        return true;
+    }
+    if t.contains("default_api.") && (t.contains("print(") || t.contains("\"name\"") || t.contains("\"tool\"")) {
+        return true;
+    }
     let has_args = t.contains("\"parameters\"") || t.contains("\"arguments\"") || t.contains("\"input\"");
     let has_name = t.contains("\"name\"");
     if has_name && has_args && extract_json_tool_name(t).is_some() {
@@ -82,6 +117,12 @@ fn is_raw_tool_call_json_start(line: &str) -> bool {
     let t = line.trim();
     if !(t.starts_with('{') || t.starts_with('[')) {
         return false;
+    }
+    if t.contains("\"tool_code\"") {
+        return true;
+    }
+    if t.contains("default_api.") && (t.contains("print(") || t.contains("\"name\"") || t.contains("\"tool\"")) {
+        return true;
     }
     let has_name = t.contains("\"name\"");
     let has_args = t.contains("\"parameters\"") || t.contains("\"arguments\"") || t.contains("\"input\"");
@@ -135,6 +176,8 @@ fn scrub_tool_trace_text(text: &str) -> String {
         && !text.contains("\"arguments\"")
         && !text.contains("\"tool_calls\"")
         && !text.contains("\"function_call\"")
+        && !text.contains("\"tool_code\"")
+        && !text.contains("default_api.")
     {
         return text.to_string();
     }
@@ -144,6 +187,10 @@ fn scrub_tool_trace_text(text: &str) -> String {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_end_matches(['\n', '\r']).trim();
+        if is_textual_tool_leak_line(trimmed) {
+            i += 1;
+            continue;
+        }
         if is_tool_trace_marker(trimmed) || is_bracket_tool_trace_line(trimmed) {
             i += 1;
             // For bracket trace lines (single-line), don't consume following prose.
@@ -153,7 +200,7 @@ fn scrub_tool_trace_text(text: &str) -> String {
             while i < lines.len() {
                 let p = lines[i];
                 let pt = p.trim_end_matches(['\n', '\r']).trim();
-                if is_tool_trace_boundary(pt) {
+                if is_tool_trace_boundary(pt) || is_textual_tool_leak_line(pt) || is_raw_tool_call_json(pt) || is_raw_tool_call_json_start(pt) {
                     break;
                 }
                 if !pt.is_empty()
@@ -210,6 +257,40 @@ fn scrub_tool_trace_text(text: &str) -> String {
                 if depth == 0 { break; }
             }
             continue;
+        }
+        // Peek for tool_code/default_api JSON blocks that start with bare '[' or '{'
+        if trimmed == "[" || trimmed == "{" || trimmed == "[{" {
+            let mut look = i + 1;
+            let mut found = false;
+            let mut scanned = 0usize;
+            while look < lines.len() && scanned < 10 {
+                let lt = lines[look].trim_end_matches(['\n', '\r']).trim();
+                look += 1;
+                if lt.is_empty() { continue; }
+                scanned += 1;
+                if lt.contains("\"tool_code\"") || (lt.contains("default_api.") && lt.contains("print(")) {
+                    found = true;
+                    break;
+                }
+                // keep scanning shallow structural lines
+                if lt == "{" || lt == "[" || lt == "}," || lt == "]," || lt.starts_with("\"") {
+                    continue;
+                }
+                break;
+            }
+            if found {
+                let mut depth: i32 = 0;
+                let mut steps = 0usize;
+                while i < lines.len() && steps < 4000 {
+                    let l = lines[i];
+                    let lt = l.trim_end_matches(['\n', '\r']).trim();
+                    depth += json_brace_delta(lt);
+                    i += 1;
+                    steps += 1;
+                    if depth <= 0 { break; }
+                }
+                continue;
+            }
         }
         out.push_str(line);
         i += 1;
