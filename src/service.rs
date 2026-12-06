@@ -122,7 +122,7 @@ fn skip_retry_when_client_gone(client_gone: bool, error: &str) -> bool {
 /// `Broken pipe (os error 32)` is an internal transport detail (a CLI child's
 /// stdin closed) — it must never be echoed to the client verbatim. Map it to a
 /// stable, actionable code; keep all other errors as-is.
-fn terminal_stream_error_surface(error: &str) -> (String, &'static str) {
+pub(crate) fn terminal_stream_error_surface(error: &str) -> (String, &'static str) {
     match crate::transport::classify_message(error) {
         crate::transport::TransportErrorClass::BrokenPipe => (
             "provider CLI session closed mid-stream; retry the request".to_string(),
@@ -2530,9 +2530,11 @@ impl ServiceRegistry {
                             .stream_events(&upstream, &request, inner_tx_clone, sticky.as_deref())
                             .await
                         {
+                            let err_str = error.to_string();
+                            let (message, code) = terminal_stream_error_surface(&err_str);
                             let _ = inner_tx.send(RunEvent::Error {
-                                message: error.to_string(),
-                                code: Some("provider_error".to_string()),
+                                message,
+                                code: Some(code.to_string()),
                             }).await;
                         }
                     }
@@ -2541,9 +2543,11 @@ impl ServiceRegistry {
                             .send_chat_completion_stream(&model, request, inner_tx_clone)
                             .await
                         {
+                            let err_str = error.to_string();
+                            let (message, code) = terminal_stream_error_surface(&err_str);
                             let _ = inner_tx.send(RunEvent::Error {
-                                message: error.to_string(),
-                                code: Some("provider_error".to_string()),
+                                message,
+                                code: Some(code.to_string()),
                             }).await;
                         }
                     }
@@ -2655,10 +2659,12 @@ impl ServiceRegistry {
                         .stream_events(&upstream, &req, tx.clone(), sticky.as_deref())
                         .await;
                     if let Err(err) = result {
+                        let err_str = err.to_string();
+                        let (message, code) = terminal_stream_error_surface(&err_str);
                         let _ = tx
                             .send(RunEvent::Error {
-                                message: err.to_string(),
-                                code: Some("provider_error".to_string()),
+                                message,
+                                code: Some(code.to_string()),
                             })
                             .await;
                     }
@@ -2699,10 +2705,12 @@ impl ServiceRegistry {
                 tokio::spawn(async move {
                     if let Err(err) = provider.send_chat_completion_stream(&model, req, tx.clone()).await {
                         tracing::error!("ollama CLI stream error: {}", err);
+                        let err_str = err.to_string();
+                        let (message, code) = terminal_stream_error_surface(&err_str);
                         let _ = tx
                             .send(RunEvent::Error {
-                                message: err.to_string(),
-                                code: Some("provider_error".to_string()),
+                                message,
+                                code: Some(code.to_string()),
                             })
                             .await;
                     } else {
@@ -2730,10 +2738,12 @@ impl ServiceRegistry {
             tokio::spawn(async move {
                 if let Err(err) = ollama.stream_events(&model, &req, tx.clone()).await {
                     tracing::error!("ollama stream_events error: {}", err);
+                    let err_str = err.to_string();
+                    let (message, code) = terminal_stream_error_surface(&err_str);
                     let _ = tx
                         .send(RunEvent::Error {
-                            message: err.to_string(),
-                            code: Some("provider_error".to_string()),
+                            message,
+                            code: Some(code.to_string()),
                         })
                         .await;
                 } else {

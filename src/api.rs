@@ -1194,8 +1194,9 @@ async fn emit_event(
             0
         }
         RunEvent::Error { message, .. } => {
+            let (safe_message, _code) = crate::service::terminal_stream_error_surface(&message);
             let _ = send_sse(tx, &ctx.chunk(serde_json::json!({
-                "content": format!("\n\n⚠️ Error: {}", message)
+                "content": format!("\n\n⚠️ Error: {}", safe_message)
             }), None)).await;
             let _ = send_sse(tx, &ctx.chunk(serde_json::json!({}), Some("error"))).await;
             0
