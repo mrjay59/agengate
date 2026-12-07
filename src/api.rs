@@ -1051,12 +1051,20 @@ async fn emit_event(
 ) -> usize {
     match event {
         RunEvent::Text { text } => {
+            let text = crate::reasoning::parser::scrub_tool_trace_text(&text);
+            if text.is_empty() {
+                return 0;
+            }
             for delta in writer.text_deltas(&text) {
                 send_delta(tx, ctx, delta).await;
             }
             0
         }
         RunEvent::ReasoningDelta { text, .. } => {
+            let text = crate::reasoning::parser::scrub_tool_trace_text(&text);
+            if text.is_empty() {
+                return 0;
+            }
             for delta in writer.reasoning_deltas(&text) {
                 send_delta(tx, ctx, delta).await;
             }

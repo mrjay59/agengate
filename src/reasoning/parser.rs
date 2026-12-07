@@ -159,7 +159,7 @@ fn json_brace_delta(s: &str) -> i32 {
 /// Strip leaked tool-trace blocks from model text.
 /// Removes trace marker lines and their payload. Stops payload skipping at the next
 /// trace marker, role boundary, or when prose-like text appears after payload.
-fn scrub_tool_trace_text(text: &str) -> String {
+pub(crate) fn scrub_tool_trace_text(text: &str) -> String {
     if !text.contains("[tool_call")
         && !text.contains("[assistant tool_call")
         && !text.contains("[tool result")

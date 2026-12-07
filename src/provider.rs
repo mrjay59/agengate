@@ -2061,11 +2061,13 @@ impl CliProvider for BridgeCliProvider {
         crate::metrics::init_metrics().observe_prompt_bytes(&self.id, &model, prompt_bytes);
         tracing::info!(
             model = %model,
+            session_id = %request.session_id.as_deref().unwrap_or(""),
             messages = request.messages.len(),
             rendered_messages = render_messages.len(),
             resumed_cli = resumed_cli,
             prompt_bytes = prompt_bytes,
             budget_bytes = self.max_prompt_chars,
+            max_history_messages = self.max_history_messages,
             "rendered prompt for CLI"
         );
         if self.prompt_tools_fallback {
@@ -2425,11 +2427,13 @@ impl CliProvider for BridgeCliProvider {
         crate::metrics::init_metrics().observe_prompt_bytes(&self.id, &model, prompt_bytes);
         tracing::info!(
             model = %model,
+            session_id = %request.session_id.as_deref().unwrap_or(""),
             messages = request.messages.len(),
             rendered_messages = render_messages.len(),
             resumed_cli = resumed_cli,
             prompt_bytes = prompt_bytes,
             budget_bytes = self.max_prompt_chars,
+            max_history_messages = self.max_history_messages,
             "rendered prompt for CLI"
         );
         if self.prompt_tools_fallback {
