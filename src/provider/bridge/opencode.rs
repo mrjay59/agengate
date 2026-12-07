@@ -868,7 +868,7 @@ impl OpenCodeSession {
             }
         }
         if allow_client_mcp {
-            let merged = Self::merge_client_mcp_servers(&mut mcp_config, &mut mcp_servers_config, client_mcp_servers);
+            let merged = Self::merge_client_mcp_servers(&mut mcp_config, &mut mcp_servers_config, client_mcp_servers, passthrough_mcp_allowlist, passthrough_mcp_denylist);
             if merged > 0 {
                 tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, merged, "Client MCP passthrough enabled");
             }
@@ -913,6 +913,8 @@ impl OpenCodeSession {
         mcp_config: &mut Value,
         mcp_servers_config: &mut Value,
         client_mcp_servers: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        _allowlist: &[String],
+        denylist: &[String],
     ) -> usize {
         let Some(servers) = client_mcp_servers else { return 0; };
         let mut merged = 0usize;
@@ -920,6 +922,8 @@ impl OpenCodeSession {
             let Some(target_obj) = target.as_object_mut() else { continue; };
             for (name, cfg) in servers {
                 if name == "agentgate" { continue; }
+                // Client MCP: only denylist applies. Allowlist is for host MCP passthrough.
+                if !denylist.is_empty() && denylist.iter().any(|d| d == name) { continue; }
                 if target_obj.contains_key(name) { continue; }
                 target_obj.insert(name.clone(), cfg.clone());
                 merged += 1;
@@ -1061,18 +1065,29 @@ impl OpenCodeSession {
             (mcp, mcp_servers)
         };
 
-        // FIX-TOOMANY-TOOLS: on strict free upstreams (e.g. 9router/free-forever),
-        // every exposed tool counts toward the provider limit. Merging host/client MCP
-        // passthrough inflates tool count beyond max_inject and causes 400 too_many_tools.
-        // Skip passthrough in minimal/free config by default.
-        if passthrough_host_mcp || allow_client_mcp {
-            tracing::info!(
-                target: "agentgate.bridge.opencode.config",
-                session_id = %session_id,
-                passthrough_host_mcp,
-                allow_client_mcp,
-                "Skipped host/client MCP passthrough in minimal free-model config to avoid too_many_tools"
-            );
+        // FIX-TOOMANY-TOOLS (controlled): on strict free upstreams (9router/free-forever),
+        // merging ALL host/client MCP can exceed tool limits. But we still need client-side
+        // MCP (AionUI) / approved host MCPs. Allow passthrough ONLY when an allowlist is set,
+        // so only explicitly approved MCP servers are merged.
+        let allowlist_guard = !passthrough_mcp_allowlist.is_empty();
+        if passthrough_host_mcp {
+            if allowlist_guard {
+                let merged = Self::merge_host_mcp_servers(&mut mcp_config, &mut mcp_servers_config, passthrough_mcp_allowlist, passthrough_mcp_denylist);
+                if merged > 0 {
+                    tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, merged, "Host MCP passthrough enabled in minimal free-model config (allowlist-controlled)");
+                }
+            } else {
+                tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, "Skipped host MCP passthrough in minimal free-model config (no allowlist; would risk too_many_tools)");
+            }
+        }
+        if allow_client_mcp {
+            // Client MCP servers come from the active AionUI/client request (usually small).
+            // Merge them so client-side MCP tools work in free-model bridge mode.
+            // Denylist still applies; allowlist is applied only when explicitly set.
+            let merged = Self::merge_client_mcp_servers(&mut mcp_config, &mut mcp_servers_config, client_mcp_servers, passthrough_mcp_allowlist, passthrough_mcp_denylist);
+            if merged > 0 {
+                tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, merged, "Client MCP passthrough enabled in minimal free-model config");
+            }
         }
 
         // FIX-TOOMANY-TOOLS: disable overlapping OpenCode built-ins in free mode.
