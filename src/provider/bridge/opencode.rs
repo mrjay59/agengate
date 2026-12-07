@@ -971,8 +971,16 @@ impl OpenCodeSession {
                 let Some(target_obj) = target.as_object_mut() else { continue };
                 for (name, cfg) in servers {
                     if name == "agentgate" { continue; }
-                    if !denylist.is_empty() && denylist.iter().any(|d| d == name) { continue; }
-                    if !allowlist.is_empty() && !allowlist.iter().any(|a| a == name) { continue; }
+                    let allow_match = |pat: &String, n: &str| {
+                        let p = pat.trim();
+                        if p.is_empty() { return false; }
+                        if p == "*" { return true; }
+                        if p == n { return true; }
+                        // prefix match: "vps" allows "vps-ssh", "vps_utama", "vps.mcp"
+                        n.starts_with(p) && n.chars().nth(p.len()).map(|c| c == '-' || c == '_' || c == '.' || c == ':').unwrap_or(false)
+                    };
+                    if !denylist.is_empty() && denylist.iter().any(|d| allow_match(d, name)) { continue; }
+                    if !allowlist.is_empty() && !allowlist.iter().any(|a| allow_match(a, name)) { continue; }
                     if target_obj.contains_key(name) { continue; }
                     target_obj.insert(name.clone(), cfg.clone());
                     merged += 1;

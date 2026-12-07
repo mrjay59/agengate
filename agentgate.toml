@@ -16,7 +16,7 @@ port = 8787
 # For production or any non-localhost bind, set at least one strong random key:
 # api_keys = ["your-secure-random-key-here"]
 api_keys = []
-request_timeout_secs = 120
+request_timeout_secs = 300
 
 # Cross-Origin Resource Sharing (CORS).
 # DEFAULT: false — blocks browser requests from other origins.
@@ -62,7 +62,7 @@ models_cmd = ["models"]
 chat_cmd = ["run", "--model", "{model}", "--thinking", "--format", "json", "{prompt}"]
 strip_ansi = true
 enabled = true
-models = ["opencode/beam-free", "opencode/deepseek-v4.1-flash-free", "opencode/flint-40b-free", "opencode/hy4-flash-free", "opencode/iceman-free", "opencode/mimo-v2.6-flash-free", "opencode/nemotron-3.5-lightning-free", "opencode/nemotron-3.5-super-vl-free", "opencode/seaglass-alpha-free", "opencode/tidepool-alpha-free"]
+models = ["opencode/deepseek-v4.1-flash-free", "opencode/flint-40b-free", "opencode/hy4-flash-free", "opencode/iceman-free", "opencode/mimo-v2.6-flash-free", "opencode/nemotron-3.5-lightning-free", "opencode/nemotron-3.5-super-vl-free", "opencode/seaglass-alpha-free", "opencode/tidepool-alpha-free"]
 transport = "stdio_shim"
 
 [[provider]]
@@ -139,14 +139,14 @@ early_role_chunk = true
 max_runs_per_key = 2
 max_parked_runs = 2
 # FIX-QUOTA-STEP: lower from 50 to bound free-tier provider calls per tool loop.
-max_steps = 25
+max_steps = 20
 call_ttl_secs = 120
 park_ttl_secs = 120
 
 # Merge host opencode.json MCP servers into the injected bridge config.
 # Default false for isolation/safety. Enable when child opencode needs host/AionUI MCP tools.
 passthrough_host_mcp = true
-passthrough_mcp_allowlist = ["vps", "vps-mcp"]
+passthrough_mcp_allowlist = ["vps", "vps-mcp", "ssh-vps"]
 passthrough_mcp_denylist = []
 # Allow client-advertised MCP servers (request.mcp_servers / mcpServers) to be merged into bridge config.
 allow_client_mcp = true
@@ -174,18 +174,22 @@ minimal_free_model = true
 
 # MCP tool-hold truncation (bridge.rs execute_tool path).
 [bridge.limits]
-max_inject = 10
-max_tools = 256
+max_inject = 256
+max_tools = 512
 max_prompt_chars = 64000
-max_result_bytes = 262144
+max_result_bytes = 131072
+max_history_messages = 40
+priority_tool_prefixes = ["team_", "aionui-team", "vps-mcp", "vps_"]
 
 # Rendered-conversation limits actually used by the CLI/bridge provider.
 # A replay re-sends the whole transcript, so this budget must stay small.
 [limits]
-max_inject = 10
-max_tools = 256
+max_inject = 256
+max_tools = 512
 max_prompt_chars = 64000
-max_result_bytes = 262144
+max_result_bytes = 131072
+max_history_messages = 40
+priority_tool_prefixes = ["team_", "aionui-team", "vps-mcp", "vps_"]
 
 [routing]
 no_tools_policy = "chat_only"
