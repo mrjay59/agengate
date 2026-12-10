@@ -112,9 +112,9 @@ pub async fn execute_test(config: &Config, model: &str, prompt: &str) -> Result<
     Ok(())
 }
 
-pub async fn execute_init(force: bool) -> Result<()> {
-    crate::config::write_default_config(force).await?;
-    println!("Config file written to default location.");
+pub async fn execute_init(path: Option<&std::path::Path>, force: bool) -> Result<()> {
+    let written = crate::config::write_default_config(path, force).await?;
+    println!("Config file written to {}", written.display());
     Ok(())
 }
 

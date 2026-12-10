@@ -30,22 +30,27 @@ struct Args {
 enum Commands {
     /// Start the API server
     Serve {
+        /// Bind host (overrides [server] host)
         #[arg(long)]
         host: Option<String>,
+        /// Bind port (overrides [server] port)
         #[arg(long)]
         port: Option<u16>,
     },
     /// Show available models from each provider
     Models {
+        /// Only show models for this provider id
         #[arg(long)]
         provider: Option<String>,
     },
     /// Test a provider chat completion
     Test {
+        /// Model id, e.g. opencode/9router/free-forever
         model: String,
+        /// Prompt text
         prompt: String,
     },
-    /// Initialize config
+    /// Initialize config (at --config path if given, else ~/.config/agentgate/agentgate.toml)
     Init {
         /// Overwrite existing config file
         #[arg(long, default_value_t = false)]
@@ -84,7 +89,18 @@ enum Commands {
         follow: bool,
     },
     /// Spike-bridge prototype test for CLI bridge providers (spec_tooling.md §17)
-    SpikeBridge { #[arg(long, default_value = "opencode")] cli: String, #[arg(long)] model: String, #[arg(long, default_value_t = 8799)] port: u16, #[arg(long, default_value = "")] prompt: String, #[arg(long, default_value_t = 600)] timeout: u64, },
+    SpikeBridge {
+        /// CLI binary to drive (default opencode)
+        #[arg(long, default_value = "opencode")] cli: String,
+        /// Model id to test through the bridge
+        #[arg(long)] model: String,
+        /// Bridge listen port
+        #[arg(long, default_value_t = 8799)] port: u16,
+        /// Prompt to send (default empty)
+        #[arg(long, default_value = "")] prompt: String,
+        /// Keep-alive/timeout seconds
+        #[arg(long, default_value_t = 600)] timeout: u64,
+    },
     /// MCP stdio shim for CLI agents (bridge.transport = "stdio_shim")
     McpShim {
         /// Session ID
@@ -138,13 +154,20 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    let config = match &args.config {
-        Some(path) => {
-            let content = tokio::fs::read_to_string(path).await?;
-            toml::from_str::<agentgate::config::Config>(&content)?
-        }
-        None => load_config().await?,
-    }.apply_env_overrides();
+    // `init` must not require the target config to exist yet: with an explicit
+    // --config pointing at a new file, the load below would fail before the
+    // Init handler could write it. Bypass loading for Init only.
+    let config = if matches!(args.command, Commands::Init { .. }) {
+        agentgate::config::Config::default().apply_env_overrides()
+    } else {
+        match &args.config {
+            Some(path) => {
+                let content = tokio::fs::read_to_string(path).await?;
+                toml::from_str::<agentgate::config::Config>(&content)?
+            }
+            None => load_config().await?,
+        }.apply_env_overrides()
+    };
 
     match &args.command {
         Commands::Serve { host, port } => {
@@ -460,8 +483,8 @@ async fn main() -> Result<()> {
             println!("Content: {}", response.choices[0].message.content.as_deref().unwrap_or(""));
         }
         Commands::Init { force } => {
-            agentgate::config::write_default_config(*force).await?;
-            println!("Config file written to default location.");
+            let path = agentgate::config::write_default_config(args.config.as_deref(), *force).await?;
+            println!("Config file written to {}", path.display());
         }
         Commands::Status => {
             agentgate::cli::execute_status(&config).await?;

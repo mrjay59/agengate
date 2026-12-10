@@ -45,6 +45,72 @@ redact_patterns = [
   'sk-[A-Za-z0-9_-]{16,}',
 ]
 
+# -----------------------------------------------------------------------------
+# Bridge / token-saver / quota / cluster (proven v0.3.45 defaults)
+# Keep [limits] and [bridge.limits] identical. max_inject=64 / max_tools=256
+# keep bridged client tools (team_*, vps-*) visible without too_many_tools.
+# -----------------------------------------------------------------------------
+[bridge]
+max_runs_per_key = 2
+max_parked_runs = 2
+max_steps = 20
+call_ttl_secs = 120
+park_ttl_secs = 120
+# Merge host opencode.json MCP servers into the injected bridge config.
+passthrough_host_mcp = true
+emit_unregistered_tools = true
+passthrough_mcp_allowlist = ["*"]
+passthrough_mcp_denylist = []
+# Allow client-advertised MCP servers to be merged into bridge config.
+allow_client_mcp = true
+# Reroute opencode free-tier models (*-free except 9router/free-forever) to
+# opencode/9router/free-forever to avoid provider.free-limit churn.
+reroute_free_models = true
+
+[bridge.isolation]
+mode = "selective"
+allowed_builtins = []
+disabled_builtins = []
+minimal_free_model = true
+
+[bridge.limits]
+max_inject = 64
+max_tools = 256
+max_prompt_chars = 24000
+max_result_bytes = 32768
+max_history_messages = 12
+priority_tool_prefixes = ["team_", "aionui-team", "vps-mcp", "vps_", "list_nodes", "run_command", "check_status", "list_dir", "system_info", "service_mgmt", "mcp__aionui-browser_", "glob", "skill_local", "check_mcp_local"]
+
+[limits]
+max_inject = 64
+max_tools = 256
+max_prompt_chars = 24000
+max_result_bytes = 32768
+max_history_messages = 12
+priority_tool_prefixes = ["team_", "aionui-team", "vps-mcp", "vps_", "list_nodes", "run_command", "check_status", "list_dir", "system_info", "service_mgmt", "mcp__aionui-browser_", "glob", "skill_local", "check_mcp_local"]
+
+# Quota defaults: cooldown 600s after first free-limit notice, watcher 12h.
+# Re-enable manually: agentgate --config <cfg> modelfree enable
+# [quota]
+# cooldown_secs = 600
+# watcher_interval_secs = 43200
+
+# Cluster: standalone (default) | master | node. See docs/agentgate-cluster.md.
+[cluster]
+mode = "standalone"
+# node_id = "my-node"
+# master_url = "http://<master-tailnet-ip>:8780"     # node mode only
+# node_url = "http://<this-node-tailnet-ip>:8780"     # node mode only
+# tailscale_only = false
+# max_active_sessions = 3
+# join_token = ""
+# node_auth_token = ""
+# [cluster.master]  (master mode; proven router-only master uses can_execute = false)
+# can_execute = false
+# self_node_id = "my-master"
+# scheduler = "least_inflight_weighted"
+# sticky_session = true
+
 [[provider]]
 id = "opencode"
 enabled = true

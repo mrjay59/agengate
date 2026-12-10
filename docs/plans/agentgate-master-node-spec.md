@@ -111,12 +111,22 @@ Node identity:
 
 ### 7.1 Node join
 
-Command/config example:
-- `agentgate serve --mode node --master-url http://<master-tailscale>:8780 --join-token ... --node-id node-ai`
+Command/config example (mode/URLs are config-only; there are no `--mode`/`--master-url` serve flags):
+
+```toml
+[cluster]
+mode = "node"
+node_id = "my-node"
+master_url = "http://<master-tailscale>:8780"
+node_url = "http://<this-node-tailscale>:8780"
+join_token = "..."   # optional; same value on master
+```
+
+- `agentgate --config <node.toml> serve --host 0.0.0.0 --port 8780`
 
 On node startup:
 1. Node collects identity/capabilities (`node_id`, tailscale IP/DNS, models/providers, max inflight, tags, version).
-2. Node calls `POST /internal/cluster/register` on master with join token.
+2. Node calls `POST /internal/cluster/join` on master with join token.
 3. Master validates token, upserts node record, marks `healthy/pending`.
 4. Master starts health polling; node starts heartbeat loop.
 5. Node appears in master pool automatically (no manual master config edit required).

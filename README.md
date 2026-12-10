@@ -58,11 +58,11 @@ enabled = true
 ### 3) Start the server
 
 ```bash
-# Windows
-.\agentgate.exe serve --config agentgate.toml
+# Windows (note: --config is a global option, before the subcommand)
+.\agentgate.exe --config agentgate.toml serve
 
 # Linux / macOS
-./agentgate serve --config agentgate.toml
+./agentgate --config agentgate.toml serve
 ```
 
 Server default: `http://127.0.0.1:8787`
