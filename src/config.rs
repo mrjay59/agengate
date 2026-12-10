@@ -1,4 +1,5 @@
 use crate::permission::{ClientToolsPolicy, NoToolsPolicy};
+use crate::types::RuntimeContext;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::fs;
@@ -30,6 +31,9 @@ pub struct Config {
     /// FIX-QUOTA-ACCOUNTING: per-key/provider/model usage limits.
     #[serde(default)]
     pub quota: QuotaConfig,
+    /// Master/node cluster mode (standalone default).
+    #[serde(default)]
+    pub cluster: ClusterConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -104,16 +108,16 @@ pub struct LimitsConfig {
     #[serde(default = "default_65536")]
     pub max_schema_bytes: usize,
     /// Maximum bytes for a tool result.
-    #[serde(default = "default_262144")]
+    #[serde(default = "default_max_result_bytes")]
     pub max_result_bytes: usize,
     /// Maximum bytes of *rendered* conversation sent to a CLI on each turn.
     /// Kept small on purpose: replay re-sends the whole transcript, so a large
     /// budget turns into multi-MB prompts and 120 s+ latency on free models.
-    #[serde(default = "default_64000")]
+    #[serde(default = "default_max_prompt_chars")]
     pub max_prompt_chars: usize,
     /// Maximum number of recent messages to include in rendered conversation.
     /// Older messages are dropped before budget packing; 0 means unlimited.
-    #[serde(default = "default_80")]
+    #[serde(default = "default_max_history_messages")]
     pub max_history_messages: usize,
     /// Minimal toolset mode: skip non-essential built-in tools and prefer
     /// client-registered tools to reduce per-turn schema/token overhead.
@@ -132,9 +136,9 @@ impl Default for LimitsConfig {
             max_tools: default_128(),
               max_inject: default_10(),
               max_schema_bytes: default_65536(),
-            max_result_bytes: default_262144(),
-            max_prompt_chars: default_64000(),
-            max_history_messages: default_80(),
+            max_result_bytes: default_max_result_bytes(),
+            max_prompt_chars: default_max_prompt_chars(),
+            max_history_messages: default_max_history_messages(),
             minimal_toolset: false,
             priority_tool_prefixes: Vec::new(),
         }
@@ -191,7 +195,66 @@ impl Config {
         if let Ok(v) = std::env::var("AGENTGATE_BRIDGE_TRANSPORT") {
             self.bridge.transport = Some(v);
         }
+        // Token saver knobs (env overrides for live tuning without rebuild).
+        if let Ok(v) = std::env::var("AGENTGATE_MAX_HISTORY_MESSAGES") {
+            if let Ok(n) = v.parse() { self.limits.max_history_messages = n; }
+        }
+        if let Ok(v) = std::env::var("AGENTGATE_MAX_PROMPT_CHARS") {
+            if let Ok(n) = v.parse() { self.limits.max_prompt_chars = n; }
+        }
+        if let Ok(v) = std::env::var("AGENTGATE_MAX_RESULT_BYTES") {
+            if let Ok(n) = v.parse() { self.limits.max_result_bytes = n; }
+        }
+        if let Ok(v) = std::env::var("AGENTGATE_MAX_INJECT") {
+            if let Ok(n) = v.parse() { self.limits.max_inject = n; }
+        }
+        if let Ok(v) = std::env::var("AGENTGATE_MAX_TOOLS") {
+            if let Ok(n) = v.parse() { self.limits.max_tools = n; }
+        }
         self
+    }
+
+    /// Build platform-aware runtime context for bridge/prompt/errors/logs.
+    pub fn get_runtime_context(&self) -> RuntimeContext {
+        let host_os = std::env::consts::OS.to_string();
+        let cwd = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .to_string();
+        let workspace_root = find_workspace_root(&cwd).unwrap_or_else(|| cwd.clone());
+        let node_id = self.cluster.node_id.clone();
+        let mode = self.cluster.mode.clone();
+
+        let log_hint = if host_os == "windows" {
+            format!("{}\\agentgate-local.err.log", workspace_root)
+        } else {
+            "journalctl -u agentgate.service --since '1 hour ago' -f".to_string()
+        };
+
+        RuntimeContext {
+            host_os,
+            workspace_root,
+            cwd,
+            session_workdir: None,
+            node_id,
+            mode,
+            log_hint,
+        }
+    }
+}
+
+fn find_workspace_root(start_dir: &str) -> Option<String> {
+    let mut current_dir = PathBuf::from(start_dir);
+    loop {
+        if current_dir.join(".git").is_dir() {
+            return Some(current_dir.to_string_lossy().to_string());
+        }
+        if current_dir.join("Cargo.toml").is_file() {
+            return Some(current_dir.to_string_lossy().to_string());
+        }
+        if !current_dir.pop() {
+            return None;
+        }
     }
 }
 
@@ -199,9 +262,9 @@ fn default_150() -> u64 { 150 }
 fn default_16() -> usize { 16 }
 fn default_128() -> usize { 128 }
 fn default_65536() -> usize { 65536 }
-fn default_262144() -> usize { 262144 }
-fn default_64000() -> usize { 64_000 }
-fn default_80() -> usize { 80 }
+fn default_max_result_bytes() -> usize { 32768 }
+fn default_max_prompt_chars() -> usize { 24000 }
+fn default_max_history_messages() -> usize { 12 }
 
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -472,8 +535,10 @@ pub struct QuotaConfig {
     /// How often the watcher re-checks quota-disabled models (default 12h).
     #[serde(default = "default_43200")]
     pub watcher_interval_secs: u64,
-    /// Cooldown from the FIRST free-limit notification before re-enable (12h).
-    #[serde(default = "default_43200")]
+    /// Cooldown from the FIRST free-limit notification before re-enable.
+    /// Upstream free limits reset within minutes, so the default is short
+    /// (600s); a 12h hold only starves the pool of healthy models.
+    #[serde(default = "default_cooldown_secs")]
     pub cooldown_secs: u64,
     /// Opt-in lightweight probe before re-enabling (default false: schedule only).
     #[serde(default)]
@@ -486,6 +551,7 @@ pub struct QuotaConfig {
 }
 
 fn default_43200() -> u64 { 43_200 }
+fn default_cooldown_secs() -> u64 { 600 }
 
 impl Default for QuotaConfig {
     fn default() -> Self {
@@ -493,7 +559,7 @@ impl Default for QuotaConfig {
             defaults: default_quota_limits(),
             rules: Vec::new(),
             watcher_interval_secs: default_43200(),
-            cooldown_secs: default_43200(),
+            cooldown_secs: default_cooldown_secs(),
             probe_on_recheck: false,
             enforce_anonymous: false,
         }
@@ -795,6 +861,98 @@ fn default_cache_ttl() -> u64 {
     900
 }
 
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClusterConfig {
+    /// standalone | master | node
+    #[serde(default = "default_cluster_mode")]
+    pub mode: String,
+    #[serde(default = "default_node_id")]
+    pub node_id: String,
+    #[serde(default)]
+    pub master_url: Option<String>,
+    /// Public/tailscale URL of this node (advertised to master in node mode).
+    #[serde(default)]
+    pub node_url: Option<String>,
+    #[serde(default)]
+    pub join_token: Option<String>,
+    #[serde(default)]
+    pub node_auth_token: Option<String>,
+    #[serde(default)]
+    pub tailscale_only: bool,
+    /// Max concurrent active requests/sessions this node will execute locally.
+    #[serde(default = "default_node_max_active_sessions")]
+    pub max_active_sessions: u32,
+    #[serde(default)]
+    pub master: MasterConfig,
+}
+
+fn default_cluster_mode() -> String { "standalone".to_string() }
+fn default_node_id() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "agentgate-node".to_string())
+}
+fn default_node_max_active_sessions() -> u32 { 3 }
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_cluster_mode(),
+            node_id: default_node_id(),
+            master_url: None,
+            node_url: None,
+            join_token: None,
+            node_auth_token: None,
+            tailscale_only: false,
+            max_active_sessions: default_node_max_active_sessions(),
+            master: MasterConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MasterConfig {
+    /// Master can also execute requests as a node.
+    #[serde(default = "default_true")]
+    pub can_execute: bool,
+    #[serde(default = "default_master_self_node_id")]
+    pub self_node_id: String,
+    #[serde(default = "default_scheduler")]
+    pub scheduler: String,
+    #[serde(default = "default_true")]
+    pub sticky_session: bool,
+    #[serde(default)]
+    pub nodes: Vec<SeedNodeConfig>,
+}
+
+fn default_master_self_node_id() -> String { "node-master".to_string() }
+fn default_scheduler() -> String { "least_inflight_weighted".to_string() }
+
+impl Default for MasterConfig {
+    fn default() -> Self {
+        Self {
+            can_execute: true,
+            self_node_id: default_master_self_node_id(),
+            scheduler: default_scheduler(),
+            sticky_session: true,
+            nodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedNodeConfig {
+    pub id: String,
+    pub url: String,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    #[serde(default = "default_max_inflight")]
+    pub max_inflight: u32,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_weight() -> u32 { 1 }
+fn default_max_inflight() -> u32 { 8 }
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -808,6 +966,7 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             auth: AuthConfig::default(),
             quota: QuotaConfig::default(),
+            cluster: ClusterConfig::default(),
         }
     }
 }
@@ -937,18 +1096,18 @@ minimal_free_model = true
 [bridge.limits]
 max_inject = 10
 max_tools = 128
-max_prompt_chars = 64000
-max_history_messages = 80
-max_result_bytes = 262144
+max_prompt_chars = 24000
+max_history_messages = 12
+max_result_bytes = 32768
 
 # Rendered-conversation limits actually used by the CLI/bridge provider.
 # A replay re-sends the whole transcript, so this budget must stay small.
 [limits]
 max_inject = 10
 max_tools = 128
-max_prompt_chars = 64000
-max_history_messages = 80
-max_result_bytes = 262144
+max_prompt_chars = 24000
+max_history_messages = 12
+max_result_bytes = 32768
 
 [routing]
 no_tools_policy = "chat_only"

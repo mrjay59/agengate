@@ -20,20 +20,23 @@ pub async fn execute_providers(config: &Config) -> Result<()> {
         // Bridge-capable agents use the MCP bridge adapter (spec_tooling.md §12).
         // Also register the native impl so `providers` reports the real binary
         // availability resolved through `resolve_binary` (nvm/npm fallbacks).
+        let runtime_ctx = Some(config.get_runtime_context());
         let provider = crate::provider::build_cli_provider(
             provider_cfg,
             Some(registry.bridge.clone()),
             Some(&config.bridge),
             Some(&config.limits),
+            runtime_ctx.clone(),
         );
         let available = provider.check_available().await;
-        let native_available = crate::provider::CliProviderImpl::new(provider_cfg.clone())
+        let native_available = crate::provider::CliProviderImpl::new(provider_cfg.clone(), runtime_ctx.clone())
             .check_available()
             .await;
         registry.register(provider).await;
         registry
             .register_native(Box::new(crate::provider::CliProviderImpl::new(
                 provider_cfg.clone(),
+                runtime_ctx,
             )))
             .await;
         let available = available || native_available;
@@ -128,6 +131,59 @@ pub async fn execute_spike_bridge(cli: String, model: String, port: u16, prompt:
     }))?;
     println!("\nSpike-bridge completed.");
     eprintln!("Spike-bridge completed. (report saved if compat file written)");
+    Ok(())
+}
+
+pub async fn execute_status(config: &Config) -> Result<()> {
+    let rt_context = config.get_runtime_context();
+    println!("AgentGate Runtime Status:");
+    println!("  Host OS: {}", rt_context.host_os);
+    println!("  Node ID: {}", rt_context.node_id);
+    println!("  Mode: {}", rt_context.mode);
+    println!("  Current Working Directory: {}", rt_context.cwd);
+    println!("  Workspace Root: {}", rt_context.workspace_root);
+    println!("  Log Hint: {}", rt_context.log_hint);
+    Ok(())
+}
+
+pub async fn execute_logs(config: &Config, tail: Option<usize>) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::fs::File;
+    use tokio::io::BufReader;
+
+    let rt_context = config.get_runtime_context();
+    let num_lines = tail.unwrap_or(100);
+
+    if rt_context.host_os == "windows" {
+        let log_path = &rt_context.log_hint;
+        if let Ok(file) = File::open(log_path).await {
+            let mut reader = BufReader::new(file);
+            let mut lines: Vec<String> = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await? > 0 {
+                lines.push(line.clone());
+                line.clear();
+            }
+            for line in lines.into_iter().rev().take(num_lines).rev() {
+                print!("{}", line);
+            }
+        } else {
+            println!("Log file not found: {}", log_path);
+        }
+    } else {
+        let cmd = format!("journalctl -u agentgate.service --since '1 hour ago' -n {} -f", num_lines);
+        let output = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .await?;
+        
+        if output.status.success() {
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+        } else {
+            eprintln!("Failed to execute log command: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
     Ok(())
 }
 

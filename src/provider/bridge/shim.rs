@@ -109,6 +109,16 @@ pub async fn run_stdio_shim(config: ShimConfig) -> Result<()> {
     // Set up stdin/stdout pipes
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
+    // Serialize stdout writes (tool calls may be handled in parallel).
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<JsonRpcResponse>();
+    let writer = tokio::spawn(async move {
+        while let Some(resp) = resp_rx.recv().await {
+            if let Err(e) = write_response(&mut stdout, &resp).await {
+                warn!("Stdio shim: failed to write response: {}", e);
+                break;
+            }
+        }
+    });
 
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
@@ -242,15 +252,28 @@ pub async fn run_stdio_shim(config: ShimConfig) -> Result<()> {
                         data: None,
                     }),
                 };
-                write_response(&mut stdout, &error_resp).await?;
+                let _ = resp_tx.send(error_resp);
                 continue;
             }
         };
 
         match msg {
             JsonRpcMessage::Request(req) => {
-                let response = handle_request(req, &bridge_client, &config, &mut initialized).await;
-                write_response(&mut stdout, &response).await?;
+                if req.method == mcp_methods::TOOLS_CALL {
+                    // Run tool calls in parallel so multiple simultaneous MCP tool requests
+                    // don't serialize behind each other (major latency win).
+                    let tx = resp_tx.clone();
+                    let client = bridge_client.clone();
+                    let cfg = config.clone();
+                    let is_init = initialized;
+                    tokio::spawn(async move {
+                        let response = handle_request(req, &client, &cfg, is_init).await;
+                        let _ = tx.send(response);
+                    });
+                } else {
+                    let response = handle_request(req, &bridge_client.clone(), &config.clone(), initialized).await;
+                    let _ = resp_tx.send(response);
+                }
             }
             JsonRpcMessage::Notification(notif) => {
                 handle_notification(notif, &mut initialized).await;
@@ -261,6 +284,8 @@ pub async fn run_stdio_shim(config: ShimConfig) -> Result<()> {
         }
     }
 
+    drop(resp_tx);
+    let _ = writer.await;
     info!("Stdio shim exiting for session {}", config.session_id);
     Ok(())
 }
@@ -270,7 +295,7 @@ async fn handle_request(
     req: JsonRpcRequest,
     bridge_client: &Arc<BridgeClient>,
     config: &ShimConfig,
-    initialized: &mut bool,
+    initialized: bool,
 ) -> JsonRpcResponse {
     match req.method.as_str() {
         mcp_methods::INITIALIZE => handle_initialize(req, config).await,
@@ -373,6 +398,37 @@ async fn handle_tools_list(req: JsonRpcRequest, config: &ShimConfig) -> JsonRpcR
 }
 
 /// Handle tools/call request - forward to bridge server via HTTP
+
+fn resolve_tool_name(name: &str, tools: &[crate::bridge::ToolSchema]) -> String {
+    if tools.iter().any(|t| t.name == name) {
+        return name.to_string();
+    }
+    // Try stripping common prefixes.
+    let prefixes = ["vps_", "vps-mcp_", "vps_mcp_", "vpsmcp_", "mcp_vps_", "mcp-vps_"];
+    for p in prefixes {
+        if let Some(stripped) = name.strip_prefix(p) {
+            if tools.iter().any(|t| t.name == stripped) {
+                return stripped.to_string();
+            }
+        }
+    }
+    // Try case-insensitive exact match.
+    let lower = name.to_lowercase();
+    if let Some(t) = tools.iter().find(|t| t.name.to_lowercase() == lower) {
+        return t.name.clone();
+    }
+    // Try suffix match (e.g. server__tool or namespace.tool) when unique.
+    let mut candidates: Vec<String> = tools.iter()
+        .filter(|t| lower.ends_with(&t.name.to_lowercase()) || t.name.to_lowercase().ends_with(&lower))
+        .map(|t| t.name.clone())
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    if candidates.len() == 1 {
+        return candidates.remove(0);
+    }
+    name.to_string()
+}
 async fn handle_tools_call(
     req: JsonRpcRequest,
     bridge_client: &Arc<BridgeClient>,
@@ -394,8 +450,8 @@ async fn handle_tools_call(
         }
     };
 
-    let tool_name = match params.get("name").and_then(|v| v.as_str()) {
-        Some(n) => n,
+    let tool_name_raw = match params.get("name").and_then(|v| v.as_str()) {
+        Some(n) => n.to_string(),
         None => {
             return JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
@@ -409,6 +465,10 @@ async fn handle_tools_call(
             };
         }
     };
+
+    // Normalize common hallucinated/flattened tool names.
+    // Examples: vps_list_nodes -> list_nodes, vps-mcp_check_status -> check_status
+    let tool_name = resolve_tool_name(&tool_name_raw, &config.tools);
 
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
@@ -559,9 +619,12 @@ pub async fn spawn_stdio_shim(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    // Pass tools via environment variable (serialized JSON)
+    // Pass tools via temp file (Windows env block can truncate large tool payloads).
     let tools_json = serde_json::to_string(&tools)?;
-    cmd.env("AGENTGATE_SHIM_TOOLS", tools_json);
+    let tools_file = std::env::temp_dir().join(format!("agentgate-shim-tools-{}.json", session_id));
+    std::fs::write(&tools_file, &tools_json)
+        .with_context(|| format!("Failed to write shim tools file {}", tools_file.display()))?;
+    cmd.env("AGENTGATE_SHIM_TOOLS_FILE", tools_file.to_string_lossy().to_string());
 
     let child = cmd.spawn().context("Failed to spawn mcp-shim process")?;
     info!("Spawned mcp-shim for session {}", session_id);

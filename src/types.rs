@@ -64,6 +64,18 @@ impl ChatMessage {
 
 pub type Message = ChatMessage;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RuntimeContext {
+    pub host_os: String,
+    pub workspace_root: String,
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_workdir: Option<String>,
+    pub node_id: String,
+    pub mode: String,
+    pub log_hint: String,
+}
+
 impl Message {
     pub fn tool_result(tool_call_id: String, name: String, content: String) -> Self {
         Self {
@@ -137,6 +149,11 @@ pub struct ChatCompletionRequest {
     /// opencode config only when bridge.allow_client_mcp is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "mcpServers")]
     pub mcp_servers: Option<HashMap<String, serde_json::Value>>,
+    /// Optional workspace/cwd hint from client (AionUI). Used for runtime_context injection.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "workspace", alias = "workspaceRoot", alias = "workspace_root")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "cwd", alias = "working_directory", alias = "workingDirectory")]
+    pub cwd: Option<String>,
     /// Internal: Set by `call_provider_native_with` when a native provider call
     /// (e.g. Ollama HTTP proxy) already returned output that may represent a
     /// multi-turn chain with tool results. Reprocesses this turn and re-issues

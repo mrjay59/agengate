@@ -51,6 +51,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Show AgentGate runtime context (host_os, workspace_root, cwd, node_id, mode, log_hint)
+    Status,
+    /// Stream recent agentgate logs (platform-aware: Windows err.log / Linux journalctl)
+    Logs {
+        /// Number of tail lines to print
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+    },
     /// Diagnostics: provider/reasoning report, client matrix, synthetic probe
     Doctor {
         /// Serve timestamped synthetic reasoning streams (no model call)
@@ -212,22 +220,43 @@ async fn main() -> Result<()> {
             )
             .with_request_timeout(std::time::Duration::from_secs(config.server.request_timeout_secs))
             .with_quota_config(&config.quota);
+            // Ensure registry sees the real loaded config (not default).
+            *registry.config.write().await = config.clone();
+            registry.cluster.reconfigure(config.cluster.mode.clone(), config.cluster.node_id.clone(), config.cluster.master.sticky_session).await;
+            registry.cluster.set_local_max_inflight(config.cluster.max_active_sessions);
+            for n in &config.cluster.master.nodes {
+                let _ = registry.cluster.upsert_node(agentgate::cluster::JoinRequest {
+                    id: n.id.clone(),
+                    url: n.url.clone(),
+                    weight: n.weight,
+                    max_inflight: n.max_inflight,
+                    tags: n.tags.clone(),
+                    can_execute: true,
+                    version: None,
+                    mode: Some("node".into()),
+                }).await;
+            }
             for provider_cfg in &config.provider {
                 // Bridge-capable agents use the MCP bridge adapter (spec_tooling.md §12);
                 // set `bridge = false` on the provider to opt out.
                 tracing::info!(id = %provider_cfg.id, transport = ?provider_cfg.transport, "Loading provider config");
+                let runtime_ctx = {
+                    let cfg = registry.config.read().await;
+                    Some(cfg.get_runtime_context())
+                };
                 let provider = agentgate::provider::build_cli_provider(
                     provider_cfg,
                     Some(registry.bridge.clone()),
                     Some(&config.bridge),
                     Some(&config.limits),
+                    runtime_ctx,
                 );
                 registry.register(provider).await;
 
                 // Also register native (non-bridge) provider for chat-only requests
                 // and for model scanning (models_cmd). Register for ALL providers
                 // so /v1/models shows scanned models from CLI, not just configured.
-                let native_provider = Some(Box::new(agentgate::provider::CliProviderImpl::new(provider_cfg.clone())) as Box<dyn agentgate::provider::CliProvider + Send + Sync>);
+                let native_provider = Some(Box::new(agentgate::provider::CliProviderImpl::new(provider_cfg.clone(), None)) as Box<dyn agentgate::provider::CliProvider + Send + Sync>);
                 if let Some(np) = native_provider {
                     registry.register_native(np).await;
                 }
@@ -247,6 +276,7 @@ async fn main() -> Result<()> {
                 let warm = registry.clone();
                 tokio::spawn(async move { warm.warm_model_cache().await });
             }
+            let cluster_for_join = registry.cluster.clone();
             let app = api().with_state(registry);
             // Wire CORS if enabled in config
             let app = if config.server.cors {
@@ -299,6 +329,22 @@ async fn main() -> Result<()> {
             // Warn if binding non-loopback without keys
             if config.server.api_keys.is_empty() && !config.auth.enabled && (host == "0.0.0.0" || host == "::") {
                 tracing::warn!("Binding to {} without api_keys: service is open to the network", host);
+            }
+            let cluster_mode = config.cluster.mode.trim().to_ascii_lowercase();
+            match cluster_mode.as_str() {
+                "standalone" | "master" | "node" => {
+                    tracing::info!("Cluster mode={} node_id={} master_can_execute={}", cluster_mode, config.cluster.node_id, config.cluster.master.can_execute);
+                }
+                _ => {
+                    tracing::warn!("Unknown cluster.mode='{}' (expected standalone|master|node); continuing as configured", config.cluster.mode);
+                }
+            }
+            if cluster_mode == "node" {
+                let cfg_for_join = config.clone();
+                let cluster_registry = cluster_for_join.clone();
+                tokio::spawn(async move {
+                    agentgate::cluster::node_join_loop(cfg_for_join, cluster_registry).await;
+                });
             }
             tracing::info!("Starting server on {}", bind_addr);
             let listener = TcpListener::bind(bind_addr.as_str()).await?;
@@ -417,6 +463,12 @@ async fn main() -> Result<()> {
             agentgate::config::write_default_config(*force).await?;
             println!("Config file written to default location.");
         }
+        Commands::Status => {
+            agentgate::cli::execute_status(&config).await?;
+        }
+        Commands::Logs { tail } => {
+            agentgate::cli::execute_logs(&config, Some(*tail)).await?;
+        }
         Commands::Doctor {
             probe_reasoning,
             probe_chain,
@@ -478,11 +530,24 @@ async fn main() -> Result<()> {
             eprintln!("Spike-bridge completed. (report saved if compat file written)");
         }
         Commands::McpShim { session, token, host, port } => {
-            // Read tools from environment variable
-            let tools_json = std::env::var("AGENTGATE_SHIM_TOOLS")
-                .map_err(|e| anyhow::anyhow!("AGENTGATE_SHIM_TOOLS env var required: {}", e))?;
+            // FIX-SHIM-TOOLS-FILE: all config builders pass the tool schemas
+            // via AGENTGATE_SHIM_TOOLS_FILE (Windows env blocks truncate large
+            // inline values), but this loader only read AGENTGATE_SHIM_TOOLS —
+            // the shim exited code 1 ("env var required"), opencode reported
+            // "mcp connect failed server=agentgate", and bridged client tools
+            // (ExecCommand/Read/Glob/...) never reached the model. Fall back
+            // to the file when the inline env var is absent/empty.
+            let tools_json = match std::env::var("AGENTGATE_SHIM_TOOLS") {
+                Ok(v) if !v.trim().is_empty() => v,
+                _ => {
+                    let file = std::env::var("AGENTGATE_SHIM_TOOLS_FILE")
+                        .map_err(|e| anyhow::anyhow!("AGENTGATE_SHIM_TOOLS_FILE env var required (and AGENTGATE_SHIM_TOOLS unset): {}", e))?;
+                    std::fs::read_to_string(&file)
+                        .map_err(|e| anyhow::anyhow!("Failed to read AGENTGATE_SHIM_TOOLS_FILE {}: {}", file, e))?
+                }
+            };
             let tools: Vec<agentgate::bridge::ToolSchema> = serde_json::from_str(&tools_json)
-                .map_err(|e| anyhow::anyhow!("Failed to parse AGENTGATE_SHIM_TOOLS: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("Failed to parse shim tools JSON: {}", e))?;
             let tool_names_preview: String = tools
                 .iter()
                 .take(20)
@@ -493,7 +558,7 @@ async fn main() -> Result<()> {
                 session_id = %session,
                 n_tools = tools.len(),
                 tool_names = %tool_names_preview,
-                "MCP shim loaded tools from AGENTGATE_SHIM_TOOLS"
+                "MCP shim loaded tools"
             );
 
             let config = agentgate::provider::bridge::shim::ShimConfig {

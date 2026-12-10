@@ -41,6 +41,7 @@ impl OllamaCliProvider {
             strip_ansi: true,
             models: config.models.clone(),
             is_available: true,
+            runtime_ctx: None,
         };
 
         Self { base, bin }

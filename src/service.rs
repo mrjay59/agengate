@@ -1,5 +1,5 @@
 use crate::bridge::BridgeServer;
-use crate::config::{BridgeConfig, ReasoningConfig, RoutingConfig, DefaultsConfig, LimitsConfig};
+use crate::config::{BridgeConfig, ReasoningConfig, RoutingConfig, DefaultsConfig, LimitsConfig, Config};
 use crate::error::AppError;
 use crate::config::ProviderConfig;
 use crate::provider::{CliProvider};
@@ -90,9 +90,16 @@ fn is_quota_error(e: &str) -> bool {
 fn is_unavailable_error(e: &str) -> bool {
     let lower = e.to_lowercase();
     lower.contains("model is unavailable")
+        // FIX-NO-ROUTE: upstream also reports "Model unavailable: <model>"
+        // with type provider.no-route (e.g. opencode/flint-40b-free). The
+        // colon form missed every previous matcher and surfaced terminally.
+        || lower.contains("model unavailable")
+        || lower.contains("provider.no-route")
         || lower.contains("upstream request failed: model is unavailable")
         || lower.contains("provider.invalid-request")
         || lower.contains("server_error")
+        || lower.contains("has been deprecated")
+        || lower.contains("model_deprecated")
 }
 
 /// Transient opencode/bridge errors worth one retry when no meaningful output was emitted.
@@ -292,6 +299,10 @@ pub struct ServiceRegistry {
     /// When true, Ollama requests are served by the CLI bridge instead of the
     /// HTTP native proxy (`ollama_mode = "cli"`).
     pub ollama_cli_mode: bool,
+    /// Full config for runtime context injection.
+    pub config: Arc<RwLock<Config>>,
+    /// Cluster registry (standalone/master/node).
+    pub cluster: Arc<crate::cluster::ClusterRegistry>,
     /// Semaphore to limit concurrent runs per provider (spec §10.3).
     pub provider_semaphores: RwLock<HashMap<String, Arc<Semaphore>>>,
     /// Default max concurrency per provider from config.
@@ -342,6 +353,19 @@ impl ServiceRegistry {
         ollama_cli_mode: bool,
         limits: LimitsConfig,
     ) -> Self {
+        let config = Arc::new(RwLock::new(Config::default()));
+        Self::with_full_config(config, routing, bridge_config, reasoning, defaults, ollama_cli_mode, limits)
+    }
+
+    pub fn with_full_config(
+        config: Arc<RwLock<Config>>,
+        routing: RoutingConfig,
+        bridge_config: BridgeConfig,
+        reasoning: ReasoningConfig,
+        defaults: DefaultsConfig,
+        ollama_cli_mode: bool,
+        limits: LimitsConfig,
+    ) -> Self {
         let bridge = Arc::new(BridgeServer::new(bridge_config.clone()));
         let run_registry = RunRegistry::new(bridge.clone(), bridge_config.clone(), crate::permission::ToolActivityPolicy::default());
         let quota_state_path = std::env::var("AGENTGATE_QUOTA_STATE_PATH")
@@ -355,6 +379,18 @@ impl ServiceRegistry {
                 base.join("agentgate").join("quota_state.json")
             });
         let quota_state = Self::load_quota_state(&quota_state_path);
+        let (cluster_mode, cluster_node_id, sticky, seed_nodes) = {
+            let cfg = config.try_read();
+            if let Ok(cfg) = cfg {
+                (cfg.cluster.mode.clone(), cfg.cluster.node_id.clone(), cfg.cluster.master.sticky_session, cfg.cluster.master.nodes.clone())
+            } else {
+                ("standalone".to_string(), "agentgate-node".to_string(), true, Vec::new())
+            }
+        };
+        let cluster = crate::cluster::ClusterRegistry::new(cluster_mode, cluster_node_id, sticky);
+        // Seed nodes (static bootstrap)
+        // Note: async insert not possible in sync ctor; seeds are best-effort handled by caller.
+        let _ = seed_nodes;
         Self {
             providers: RwLock::new(HashMap::new()),
             native_providers: RwLock::new(HashMap::new()),
@@ -366,6 +402,8 @@ impl ServiceRegistry {
             bridge_config,
             reasoning,
             ollama_cli_mode,
+            config,
+            cluster,
             provider_semaphores: RwLock::new(HashMap::new()),
             max_concurrency_per_provider: defaults.max_concurrency_per_provider,
             limits,
@@ -402,7 +440,7 @@ impl ServiceRegistry {
             quota_state: Arc::new(RwLock::new(quota_state)),
             quota_state_path,
             quota_watcher_interval: Duration::from_secs(43_200),
-            quota_cooldown: Duration::from_secs(43_200),
+            quota_cooldown: Duration::from_secs(600),
         }
     }
 
@@ -460,7 +498,13 @@ impl ServiceRegistry {
         // FIX-QUOTA-WATCHER: cooldown runs from the LAST notification so repeated
         // free.limit hits keep the model disabled, while `disabled_at_unix`
         // preserves the very first notification for auditing.
-        let retry_after = now.saturating_add(self.quota_cooldown.as_secs());
+        // Deprecated models stay out until next UTC day; quota/unavailable
+        // disables use the (short) configured cooldown.
+        let retry_after = if reason == "model_deprecated" {
+            ((now / 86_400) + 1) * 86_400
+        } else {
+            now.saturating_add(self.quota_cooldown.as_secs())
+        };
         let source = if reason.to_lowercase().contains("429") {
             "http_429"
         } else if reason.to_lowercase().contains("free") {
@@ -489,6 +533,75 @@ impl ServiceRegistry {
             tracing::warn!(event="quota.model.disabled_first_seen", model=%model, provider_id=%provider_id, first_seen_unix=first_seen, retry_after_unix=retry_after, reason=%reason, source=%source, "Model disabled on first quota notification");
         }
         tracing::warn!(event="quota.model.disabled", model=%model, provider_id=%provider_id, retry_after_unix=retry_after, reason=%reason, "Model disabled due to quota exhaustion");
+        drop(st);
+        // FIX-CLUSTER-MODEL-PROPAGATION: notify master (mode=node) so it can
+        // broadcast this disable to every other node.
+        let target = {
+            let cfg = self.config.read().await;
+            if cfg.cluster.mode == "node" {
+                cfg.cluster.master_url.clone().filter(|u| !u.trim().is_empty())
+                    .map(|u| (u, cfg.cluster.node_id.clone(), cfg.cluster.node_auth_token.clone().or_else(|| cfg.cluster.join_token.clone())))
+            } else {
+                None
+            }
+        };
+        Self::spawn_model_disabled_notice(&target, model, reason, retry_after);
+    }
+
+    /// Fire-and-forget POST of a model-disabled notice to the master.
+    /// `target` = (master_url, this node_id, bearer token).
+    fn spawn_model_disabled_notice(
+        target: &Option<(String, String, Option<String>)>,
+        model: &str,
+        reason: &str,
+        retry_after_unix: u64,
+    ) {
+        let Some((master_url, origin_id, token)) = target.clone() else { return };
+        let notice = crate::cluster::ModelDisabledNotice {
+            model: model.to_string(),
+            reason: reason.to_string(),
+            retry_after_unix,
+            origin_node_id: Some(origin_id),
+        };
+        tokio::spawn(async move {
+            if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build() {
+                let mut rb = client
+                    .post(format!("{}/internal/cluster/model-disabled", master_url.trim_end_matches('/')))
+                    .json(&notice);
+                if let Some(t) = token { rb = rb.bearer_auth(t); }
+                let _ = rb.send().await;
+            }
+        });
+    }
+
+    /// Apply a cluster-broadcast model disable to the local quota state.
+    /// Does NOT re-notify (master is the only broadcaster).
+    pub async fn apply_remote_model_disabled(&self, model: &str, reason: &str, retry_after_unix: u64) {
+        let ml = model.to_lowercase();
+        if ml.contains("9router/free-forever") || ml.contains("9router/free_forever") {
+            return;
+        }
+        let now = Self::now_unix();
+        let retry_after = retry_after_unix.max(now.saturating_add(3600));
+        let key = Self::quota_model_key("opencode", model);
+        let mut st = self.quota_state.write().await;
+        let previous = st.disabled.get(&key);
+        let first_seen = previous.map(|e| e.disabled_at_unix).unwrap_or(now);
+        let recheck_count = previous.map(|e| e.recheck_count).unwrap_or(0);
+        let entry = QuotaDisabledModel {
+            model: model.to_string(),
+            provider_id: "opencode".to_string(),
+            disabled_at_unix: first_seen,
+            retry_after_unix: retry_after,
+            reason: reason.to_string(),
+            last_seen_quota_at: now,
+            recheck_count,
+            source: reason.to_string(),
+        };
+        st.disable(key.clone(), entry);
+        self.save_quota_state(&st);
+        drop(st);
+        tracing::warn!(event="quota.model.disabled_remote", model=%model, reason=%reason, retry_after_unix=retry_after, "Model disabled via cluster broadcast");
     }
 
     /// Clear quota-disabled state for all free models (*-free, free-forever).
@@ -616,6 +729,13 @@ impl ServiceRegistry {
         let disabled = { self.quota_state.read().await.is_disabled(&key, now) };
         let req_lower = requested_model.to_lowercase();
         let is_9router_fallback = req_lower.contains("9router/free-forever") || req_lower.contains("9router/free_forever");
+        // FIX-FREEFOREVER-NO-REROUTE: free-forever is the designated single
+        // failover target; rerouting away from it wastes a doomed attempt
+        // (measured: tidepool 400 then failover back, +~3s). Keep it as-is;
+        // in-call quota/unavailable failover still applies from other models.
+        if is_9router_fallback {
+            return requested_model.to_string();
+        }
         let is_free = req_lower.ends_with("-free") || req_lower == "free" || is_9router_fallback;
         if !disabled && !is_free {
             return requested_model.to_string();
@@ -657,6 +777,43 @@ impl ServiceRegistry {
         requested_model.to_string()
     }
 
+    /// Refresh opencode free-model list (includes big-pickle) from provider scan.
+    /// Updates in-memory config model list for opencode provider.
+    pub async fn refresh_opencode_free_models(self: &Arc<Self>) {
+        let provider = {
+            let providers = self.providers.read().await;
+            providers.get("opencode").cloned()
+        };
+        let Some(provider) = provider else { return; };
+        let models = match tokio::time::timeout(std::time::Duration::from_secs(15), provider.scan_models()).await {
+            Ok(Ok(v)) => v,
+            _ => return,
+        };
+        let mut free: Vec<String> = models.into_iter()
+            .filter(|m| {
+                let l = m.to_lowercase();
+                l.contains("big-pickle") || l.ends_with("-free") || l.contains("/free")
+            })
+            .collect();
+        free.sort();
+        free.dedup();
+        if free.is_empty() { return; }
+
+        // Update in-memory config provider model list.
+        let mut cfg = self.config.write().await;
+        if let Some(p) = cfg.provider.iter_mut().find(|p| p.id == "opencode") {
+            if p.models != free {
+                tracing::info!(event="models.opencode_free.refreshed", count=free.len(), models=?free, "Updated opencode free model list");
+                p.models = free.clone();
+            }
+        }
+        drop(cfg);
+
+        // Refresh model cache for opencode.
+        let mut cache = self.model_cache.write().await;
+        cache.insert("opencode".to_string(), (free, std::time::Instant::now()));
+    }
+
     pub fn start_quota_watcher(self: &Arc<Self>) {
         let this = Arc::clone(self);
         let interval_secs = this.quota_watcher_interval.as_secs();
@@ -675,6 +832,8 @@ impl ServiceRegistry {
                 .ok()
                 .and_then(|m| m.modified().ok());
             tracing::info!(event="quota.watcher.started", interval_secs=interval_secs, "Quota watcher started");
+            // Initial refresh at startup.
+            this.refresh_opencode_free_models().await;
             loop {
                 tokio::select! {
                     _ = reload_interval.tick() => {
@@ -692,6 +851,8 @@ impl ServiceRegistry {
                         tracing::info!(event="quota.state.reloaded", models=count, "Reloaded quota state after external change (modelfree enable)");
                     }
                     _ = recheck_interval.tick() => {
+                        // Refresh free model list every watcher interval (default 12h).
+                        this.refresh_opencode_free_models().await;
                         let now = Self::now_unix();
                         let mut st = this.quota_state.write().await;
                         let mut due: Vec<(String, u64, u32)> = Vec::new();
@@ -1051,11 +1212,14 @@ impl ServiceRegistry {
                 self.register_http_provider(provider_cfg).await;
                 continue;
             }
-            let provider =
-                crate::provider::build_cli_provider(provider_cfg, Some(self.bridge.clone()), Some(&self.bridge_config), Some(&self.limits));
+            let runtime_ctx = {
+                let cfg = self.config.read().await;
+                Some(cfg.get_runtime_context())
+            };
+            let provider = crate::provider::build_cli_provider(provider_cfg, Some(self.bridge.clone()), Some(&self.bridge_config), Some(&self.limits), runtime_ctx);
             self.register(provider).await;
             let native: Box<dyn CliProvider + Send + Sync> =
-                Box::new(crate::provider::CliProviderImpl::new(provider_cfg.clone()));
+                Box::new(crate::provider::CliProviderImpl::new(provider_cfg.clone(), None));
             self.register_native(native).await;
         }
     }
@@ -1631,10 +1795,11 @@ impl ServiceRegistry {
 
     async fn call_provider_native_with(&self, provider: Arc<dyn CliProvider + Send + Sync>, request: ChatCompletionRequest) -> Result<ChatCompletionResponse, AppError> {
         let mut model = request.model.clone();
+        let original_model = request.model.clone();
         let provider_id = provider.id().to_string();
         let timeout_secs = provider_call_timeout_secs();
         let gateway_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        tracing::info!(model, provider_id = %provider_id, timeout_secs, "call_provider_native_with: calling send_chat_completion");
+        tracing::info!(model = %model, original_model = %original_model, provider_id = %provider_id, timeout_secs, "call_provider_native_with: calling send_chat_completion");
         let _ = &gateway_deadline;
         // FIX-QUOTA-RETRY: retry only quota/free-limit failures with bounded
         // exponential backoff (1s, 2s, 4s). Other errors still fail fast.
@@ -1643,6 +1808,9 @@ impl ServiceRegistry {
         let mut request = request;
         let mut quota_failover_attempts: u32 = 0;
         const MAX_QUOTA_FAILOVERS: u32 = 1;
+        // FIX-INVALID-RETRY (native): bounded same-model retries for upstream
+        // invalid stream events (malformed delta.content from 9router).
+        let mut invalid_retries: u32 = 0;
         // FIX-QUOTA-NO-SPAWN: reroute quota-disabled/free opencode models first;
         // fail fast only when final target is quota-disabled or pool is exhausted.
         if provider_id == "opencode" {
@@ -1657,6 +1825,7 @@ impl ServiceRegistry {
                 request.agentgate_force_fresh_cli_session = true;
                 request.model = routed;
                 model = request.model.clone();
+                tracing::info!(model = %model, original_model = %original_model, provider_id = %provider_id, "call_provider_native_with: rerouted model before call");
             }
             let final_disabled = self.is_model_quota_disabled(&provider_id, &request.model).await;
             if final_disabled {
@@ -1679,18 +1848,43 @@ impl ServiceRegistry {
             .await;
             match call {
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
+                    if matches!(crate::transport::classify_message(e), crate::transport::TransportErrorClass::InvalidOutput)
+                        && invalid_retries < 2 =>
+                {
+                    // FIX-INVALID-RETRY (native): malformed upstream stream
+                    // events are transient; retry same model fresh instead of
+                    // surfacing a terminal provider_error to the client.
+                    invalid_retries += 1;
+                    tracing::warn!(provider_id = %provider_id, model = %model, attempt = invalid_retries, "upstream invalid stream event; retrying same model with fresh session");
+                    request.agentgate_force_fresh_cli_session = true;
+                    if let Some(sid) = request.session_id.clone() {
+                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                    }
+                    continue;
+                }
+                Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
                     if is_unavailable_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) =>
                 {
                     quota_failover_attempts += 1;
                     let from_model = model.clone();
-                    // FIX-FAILOVER-UNAVAILABLE: do NOT mark quota-disabled — this is
-                    // an availability error, not account exhaustion. Briefly cool the
-                    // model down in the LB and try another free model.
-                    crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
-                    model = self
-                        .pick_available_free_model_for(&provider_id, request.session_id.as_deref(), "model_unavailable", Some(&from_model))
-                        .await
-                        .unwrap_or_else(|| "opencode/9router/free-forever".to_string());
+                    let err_lower = e.to_lowercase();
+                    let is_deprecated = err_lower.contains("has been deprecated") || err_lower.contains("model_deprecated");
+                    // FIX-NO-ROUTE-DISABLE: a no-route/unavailable model (e.g.
+                    // flint-40b-free) must be disabled, not just cooled down
+                    // for 60s — otherwise the pool keeps re-selecting it and
+                    // every later request wastes its single failover on it.
+                    let is_no_route = err_lower.contains("model unavailable") || err_lower.contains("provider.no-route");
+                    let disable_model = is_deprecated || is_no_route;
+                    if disable_model {
+                        self.mark_model_quota_disabled(&provider_id, &from_model, if is_deprecated { "model_deprecated" } else { "model_unavailable" }).await;
+                    }
+                    // Generic availability errors: brief LB cooldown + pool pick.
+                    crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, if disable_model { 3600 } else { 60 });
+                    // FIX-UNAVAILABLE-DIRECT: all unavailable failovers go
+                    // directly to 9router/free-forever. Pool-picking could
+                    // select another dead model (flint no-route) and burn the
+                    // single failover budget, surfacing a terminal error.
+                    model = "opencode/9router/free-forever".to_string();
                     request.model = model.clone();
                     request.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = request.session_id.clone() {
@@ -1700,7 +1894,8 @@ impl ServiceRegistry {
                         provider_id = %provider_id,
                         from_model = %from_model,
                         to_model = %model,
-                        "upstream model unavailable; failing over to another free model"
+                        deprecated = is_deprecated,
+                        "upstream model unavailable/deprecated; failing over to another free model"
                     );
                     continue;
                 }
@@ -1785,15 +1980,15 @@ impl ServiceRegistry {
             }
                 Err(_) => {
                     crate::metrics::init_metrics().record_cli_exit(false);
-                    tracing::error!(model, provider_id = %provider_id, timeout_secs, "call_provider_native_with: provider call timed out");
+                    tracing::error!(model = %model, original_model = %original_model, provider_id = %provider_id, timeout_secs, "call_provider_native_with: provider call timed out");
                     return Err(AppError::ProviderError(format!(
-                        "provider '{}' produced no result within {}s (timed out)",
-                        provider_id, timeout_secs
+                        "provider '{}' model '{}' (requested '{}') produced no result within {}s (timed out)",
+                        provider_id, model, original_model, timeout_secs
                     )));
                 }
             }
         };
-        tracing::info!(model, provider_id = %provider_id, "call_provider_native_with: got response");
+        tracing::info!(model = %model, original_model = %original_model, provider_id = %provider_id, "call_provider_native_with: got response");
         match response {
             crate::provider::ProviderResponse::Success { content: text, reasoning, tool_calls, session_id, .. } => {
                 crate::metrics::init_metrics().record_cli_exit(true);
@@ -2811,6 +3006,17 @@ impl ServiceRegistry {
             let reroute_free_models = self.bridge_config.reroute_free_models;
             let quota_state_clone = self.quota_state.clone();
             let quota_state_path_clone = self.quota_state_path.clone();
+            // FIX-CLUSTER-MODEL-PROPAGATION: captured for stream-failover
+            // disable notices (spawned task cannot borrow `self`).
+            let cluster_notice_target: Option<(String, String, Option<String>)> = {
+                let cfg = self.config.read().await;
+                if cfg.cluster.mode == "node" {
+                    cfg.cluster.master_url.clone().filter(|u| !u.trim().is_empty())
+                        .map(|u| (u, cfg.cluster.node_id.clone(), cfg.cluster.node_auth_token.clone().or_else(|| cfg.cluster.join_token.clone())))
+                } else {
+                    None
+                }
+            };
             let opencode_free_models: Vec<String> = if provider_id_owned == "opencode" {
                 let providers = self.providers.read().await;
                 providers.get(&provider_id_owned).map(|p| p.models()).unwrap_or_default()
@@ -2820,6 +3026,10 @@ impl ServiceRegistry {
                 let had_meaningful_output = Arc::new(AtomicBool::new(false));
                 let mut quota_failover_attempts: u32 = 0;
         const MAX_QUOTA_FAILOVERS: u32 = 1;
+                // FIX-INVALID-BUDGET: invalid-output recovery has its own
+                // budget so a prior quota failover in the same turn cannot
+                // starve it (observed terminal surfacing at 07:30:29Z).
+                let mut invalid_output_failover_attempts: u32 = 0;
                 let mut transient_retries: u32 = 0;
                 let mut model = model;
                 let mut req = req;
@@ -2942,7 +3152,13 @@ impl ServiceRegistry {
                     // FIX-INVALID-OUTPUT-FAILOVER: 9router intermittently emits
                     // non-string delta.content mid-stream; suppress it so the
                     // caller can reroute instead of breaking the client stream.
-                    let can_failover_invalid = can_failover_quota;
+                    // FIX-INVALID-GATE: do NOT gate suppression on quota
+                    // candidacy — free-forever is excluded there, so its
+                    // invalid events were forwarded to the client (⚠️ surfacing)
+                    // and the retry was then skipped as "client gone".
+                    // Transient retry (same model, fresh session) is the right
+                    // first recovery for invalid events on any opencode model.
+                    let can_failover_invalid = can_failover_quota || provider_id == "opencode";
                     let can_transient_retry = transient_retries < 3
                         && !had_meaningful_output.load(Ordering::Relaxed);
                     let forwarder = tokio::spawn(async move {
@@ -3075,10 +3291,11 @@ impl ServiceRegistry {
                         if quota {
                             quota_failover_attempts += 1;
                             let from_model = model.clone();
-                            // Mark model as quota-disabled until next UTC day
+                            // Mark model as quota-disabled for a short cooldown
+                            // (upstream free limits reset within minutes).
                             {
                                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                let retry_after = ((now / 86_400) + 1) * 86_400;
+                                let retry_after = now.saturating_add(600);
                                 let key = { let ml = from_model.trim().to_lowercase(); if ml.starts_with("agg/") { ml[4..].to_string() } else { ml.clone() } };
                                 let mut st = quota_state_clone.write().await;
                                 let previous = st.disabled.get(&key).cloned();
@@ -3095,6 +3312,7 @@ impl ServiceRegistry {
                                 if let Some(parent) = quota_state_path_clone.parent() { let _ = std::fs::create_dir_all(parent); }
                                 if let Ok(s) = serde_json::to_string_pretty(&*st) { let _ = std::fs::write(&quota_state_path_clone, s); }
                                 tracing::warn!(event="quota.model.disabled", model=%from_model, provider_id=%provider_id, retry_after_unix=retry_after, "Model disabled due to quota exhaustion");
+                                Self::spawn_model_disabled_notice(&cluster_notice_target, &from_model, "quota_exhausted", retry_after);
                             }
                             // FIX-LB: after disabling the exhausted model, try
                             // the remaining free pool before the hard fallback.
@@ -3131,33 +3349,44 @@ impl ServiceRegistry {
                         if unavailable {
                             quota_failover_attempts += 1;
                             let from_model = model.clone();
-                            // Cool down briefly in LB, do NOT mark quota-disabled.
-                            crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
-                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                            let mut failover_candidates: Vec<crate::gateway::LbCandidate> = opencode_free_models.iter()
-                                .filter(|m| !m.eq_ignore_ascii_case(&from_model))
-                                .map(|m| crate::gateway::LbCandidate::new(m.clone(), provider_id.clone()))
-                                .collect();
-                            let mut eligible = Vec::new();
-                            {
-                                let st = quota_state_clone.read().await;
-                                for candidate in failover_candidates.drain(..) {
-                                    if !st.is_disabled(&candidate.key(), now) { eligible.push(candidate); }
+                            // FIX-NO-ROUTE-DISABLE (stream): no-route models are
+                            // disabled until next UTC day and failover goes
+                            // directly to free-forever (see native path).
+                            let err_lower = err_str.to_lowercase();
+                            let is_no_route = err_lower.contains("model unavailable") || err_lower.contains("provider.no-route");
+                            if is_no_route {
+                                {
+                                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                    let retry_after = ((now / 86_400) + 1) * 86_400;
+                                    let key = { let ml = from_model.trim().to_lowercase(); if ml.starts_with("agg/") { ml[4..].to_string() } else { ml.clone() } };
+                                    let mut st = quota_state_clone.write().await;
+                                    let previous = st.disabled.get(&key).cloned();
+                                    st.disable(key.clone(), QuotaDisabledModel {
+                                        model: from_model.clone(),
+                                        provider_id: provider_id.clone(),
+                                        disabled_at_unix: previous.as_ref().map(|e| e.disabled_at_unix).unwrap_or(now),
+                                        retry_after_unix: retry_after,
+                                        reason: "model_unavailable".to_string(),
+                                        last_seen_quota_at: now,
+                                        recheck_count: previous.as_ref().map(|e| e.recheck_count).unwrap_or(0),
+                                        source: "model_unavailable".to_string(),
+                                    });
+                                    if let Some(parent) = quota_state_path_clone.parent() { let _ = std::fs::create_dir_all(parent); }
+                                    if let Ok(s) = serde_json::to_string_pretty(&*st) { let _ = std::fs::write(&quota_state_path_clone, s); }
+                                    tracing::warn!(event="quota.model.disabled", model=%from_model, provider_id=%provider_id, retry_after_unix=retry_after, "Model disabled due to unavailable/no-route");
+                                    Self::spawn_model_disabled_notice(&cluster_notice_target, &from_model, "model_unavailable", retry_after);
                                 }
+                                crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 3600);
+                                model = "opencode/9router/free-forever".to_string();
+                            } else {
+                                // Generic availability: brief LB cooldown, do NOT mark
+                                // quota-disabled, but failover directly to
+                                // free-forever (FIX-UNAVAILABLE-DIRECT: pool-picking
+                                // could select another dead model and burn the
+                                // single failover budget -> terminal error).
+                                crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
+                                model = "opencode/9router/free-forever".to_string();
                             }
-                            model = match crate::gateway::lb::select(
-                                crate::gateway::DEFAULT_FREE_POOL,
-                                &eligible,
-                                &from_model,
-                                "model_unavailable",
-                                req.session_id.as_deref(),
-                                None,
-                            ).await {
-                                Some(selection) => selection.model,
-                                None => crate::gateway::lb::fallback_selection(
-                                    crate::gateway::DEFAULT_FREE_POOL, &from_model, "pool_exhausted",
-                                ).await.model,
-                            };
                             req.model = model.clone();
                             req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
@@ -3231,10 +3460,10 @@ impl ServiceRegistry {
                             retry_class,
                             crate::transport::TransportErrorClass::InvalidOutput,
                         )
-                        && quota_failover_attempts < MAX_QUOTA_FAILOVERS
-                        && is_opencode_quota_failover_candidate(&provider_id, &model);
+                        && invalid_output_failover_attempts < 1
+                        && provider_id == "opencode";
                         if invalid_output_failover {
-                            quota_failover_attempts += 1;
+                            invalid_output_failover_attempts += 1;
                             let from_model = model.clone();
                             crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();

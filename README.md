@@ -2,7 +2,7 @@
 
 AgentGate is an OpenAI-compatible AI gateway. It exposes HTTP endpoints like `/v1/chat/completions` and `/v1/models`, then routes requests to CLI agents and HTTP providers behind one API.
 
-**Current version:** `0.3.43`
+**Current version:** `0.3.45`
 
 ## What it does
 
@@ -13,6 +13,8 @@ AgentGate is an OpenAI-compatible AI gateway. It exposes HTTP endpoints like `/v
 - **API key lifecycle**: manage gateway API keys for client access.
 - **Proxy, load balancer, and combo routing**: route traffic across upstreams/providers with fallback.
 - **Transport hardening**: better handling for transient network/provider errors (retries, classification, safer cleanup).
+- **Master/node cluster**: standalone/master/node modes with least-inflight weighted routing, sticky sessions, per-node session caps, and cluster-wide model-disable propagation. See `docs/agentgate-cluster.md`.
+- **Token saver**: bounded rendered prompts (history window + byte budget) with pinned task/system blocks, a compact path-history index, and a pointer to the full on-disk conversation history — long sessions stay coherent without resending the whole transcript.
 
 ## Quick start
 

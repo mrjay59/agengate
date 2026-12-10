@@ -8,17 +8,17 @@ use crate::reasoning::{
 use crate::service::ServiceRegistry;
 use crate::types::{
     AddKeyRequest, AddMcpRequest, AddProviderRequest, ChatCompletionRequest,
-    ModelsResponse, ProxyRequest, AddSkillRequest,
+    ModelsResponse, ProxyRequest, AddSkillRequest, RuntimeContext,
 };
 
+use std::sync::Arc;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response, Sse},
-    routing::{get, patch, post, put},
+    routing::{get, post, put},
     Json, Router,
 };
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -34,6 +34,14 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         .route("/_bridge/mcp/:session_id", post(bridge_mcp).delete(bridge_mcp_delete))
         .route("/_bridge/resolve/:call_id", post(bridge_resolve))
         .route("/_bridge/preflight/:session_id", get(preflight_isolation_check))
+        // Internal cluster (master/node MVP)
+        .route("/internal/cluster/join", post(cluster_join))
+        .route("/internal/cluster/heartbeat", post(cluster_heartbeat))
+        .route("/internal/cluster/nodes", get(cluster_nodes))
+        .route("/internal/cluster/nodes/:id/drain", post(cluster_drain_node))
+        .route("/internal/cluster/nodes/:id/enable", post(cluster_enable_node))
+        .route("/internal/cluster/status", get(cluster_status))
+        .route("/internal/cluster/model-disabled", post(cluster_model_disabled))
         // Admin management plane (spec §8.2). All routes require admin scope
         // and return redacted payloads; see gateway::admin::authorize.
         .route("/admin/providers", get(admin_api::list_providers).post(admin_api::add_provider))
@@ -47,6 +55,8 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         .route("/admin/proxies/*id", get(admin_api::get_proxy).patch(admin_api::update_proxy).delete(admin_api::delete_proxy).post(admin_api::test_proxy))
         .route("/admin/pools", get(admin_api::list_pools).put(admin_api::put_pool))
         .route("/admin/pools/:name", put(admin_api::put_pool_named))
+        // T2: Internal runtime context endpoint.
+        .route("/internal/runtime/context", get(runtime_context_handler))
         .route("/admin/status", get(admin_api::gateway_status))
         // FIX-KEYSTORE / FIX-QUOTA-ACCOUNTING: key lifecycle + usage/quota.
         // Owned by Quota & Key Store; kept in its own block to avoid clashing
@@ -64,6 +74,12 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         .route("/admin/proxy", post(proxy))
         .route("/admin/skill", post(add_skill))
         .route("/admin/mcp", post(add_mcp))
+}
+
+async fn runtime_context_handler(State(registry): State<Arc<ServiceRegistry>>) -> Json<RuntimeContext> {
+    let config = registry.config.read().await;
+    let rt_context = config.get_runtime_context();
+    Json(rt_context)
 }
 
 /// Preflight isolation check before a tool-capable turn is admitted (spec §13.2).
@@ -303,11 +319,25 @@ async fn chat_completions(
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             request.model.hash(&mut h);
-            // Hash first stable user message as conversation anchor.
-            if let Some(first_user) = request.messages.iter().find(|m| matches!(m.role, crate::types::MessageRole::User)) {
-                if let Some(c) = &first_user.content { c.hash(&mut h); }
+            // FIX-SESSION-MIXING: include key identity + conversation prefix before the
+            // first assistant message to avoid collapsing different chats that start
+            // with the same prompt into one auto session.
+            if let Some(kid) = crate::keystore::identity_from_headers(&headers) {
+                kid.id.hash(&mut h);
+                kid.name.hash(&mut h);
+                kid.static_key.hash(&mut h);
             }
-            // Hash message count bucket to avoid over-colliding identical single-turn prompts too aggressively? No - keep stable.
+            let mut saw_assistant = false;
+            for m in &request.messages {
+                if matches!(m.role, crate::types::MessageRole::Assistant) { saw_assistant = true; break; }
+                m.role.to_string().hash(&mut h);
+                if let Some(c) = &m.content { c.hash(&mut h); }
+                if let Some(tc) = &m.tool_calls {
+                    for t in tc { t.id.hash(&mut h); t.function.name.hash(&mut h); t.function.arguments.hash(&mut h); }
+                }
+                if let Some(id) = &m.tool_call_id { id.hash(&mut h); }
+            }
+            if !saw_assistant { request.messages.len().hash(&mut h); }
             let sid = format!("auto:{:016x}", h.finish());
             request.session_id = Some(sid);
         }
@@ -320,6 +350,88 @@ async fn chat_completions(
         request.messages.len(),
         request.session_id.as_deref().unwrap_or("-")
     );
+
+    // Cluster master routing (MVP): forward to selected node unless this is local/self or already forwarded.
+    if registry.cluster.mode_string().await == "master" && !headers.get("x-agentgate-forwarded").is_some() {
+        let cfg = registry.config.read().await.clone();
+        // Ensure local self node exists in registry when master can execute.
+        if cfg.cluster.master.can_execute {
+            let self_url = format!("http://127.0.0.1:{}", cfg.server.port);
+            let _ = registry.cluster.upsert_node(crate::cluster::JoinRequest {
+                id: cfg.cluster.master.self_node_id.clone(),
+                url: self_url,
+                weight: 1,
+                max_inflight: cfg.defaults.max_concurrency_per_provider as u32,
+                tags: vec!["master".into(),"local".into()],
+                can_execute: true,
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                mode: Some("master".into()),
+            }).await;
+        }
+        // Also register configured seed nodes (idempotent).
+        for n in &cfg.cluster.master.nodes {
+            let _ = registry.cluster.upsert_node(crate::cluster::JoinRequest {
+                id: n.id.clone(),
+                url: n.url.clone(),
+                weight: n.weight,
+                max_inflight: n.max_inflight,
+                tags: n.tags.clone(),
+                can_execute: true,
+                version: None,
+                mode: Some("node".into()),
+            }).await;
+        }
+        let mut exclude: Vec<String> = Vec::new();
+        for _attempt in 0..3 {
+            let Some(target) = registry.cluster.select_node_excluding(request.session_id.as_deref(), &exclude).await else { break; };
+            let self_id = cfg.cluster.master.self_node_id.clone();
+            let is_self = target.id == self_id || crate::cluster::is_loopback_url(&target.url);
+            if is_self { break; }
+            if cfg.cluster.tailscale_only && !(crate::cluster::is_tailscale_url(&target.url) || crate::cluster::is_loopback_url(&target.url)) {
+                exclude.push(target.id.clone());
+                continue;
+            }
+            registry.cluster.mark_inflight(&target.id, 1).await;
+            let res = proxy_chat_to_node(&registry, &headers, &request, &target).await;
+            registry.cluster.mark_inflight(&target.id, -1).await;
+            match &res {
+                Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
+                    tracing::warn!(event="cluster.proxy.failover", node_id=%target.id, status=%resp.status().as_u16(), "node busy/error; retrying on another node");
+                    exclude.push(target.id.clone());
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(event="cluster.proxy.error", node_id=%target.id, error=%e.to_string(), "retrying on another node");
+                    exclude.push(target.id.clone());
+                    continue;
+                }
+                Ok(_) => return res,
+            }
+        }
+        // If we got here, no worker node handled the request.
+        if !cfg.cluster.master.can_execute {
+            return Err(AppError::ProviderError(
+                "Semua node cluster sedang sibuk/tidak tersedia (master can_execute=false). Coba lagi nanti.".to_string(),
+            ));
+        }
+    }
+
+    // Node/local execution admission limit (cluster max active sessions).
+    let _local_slot = match registry.cluster.try_acquire_local_slot_guard() {
+        Some(g) => g,
+        None => {
+            let max = registry.cluster.local_max_inflight();
+            let cur = registry.cluster.local_inflight();
+            return Err(AppError::QuotaExceeded {
+                reason: format!(
+                    "Node ini sedang penuh: {} sesi aktif (maks {}). Request ditolak, coba node/master lain.",
+                    cur, max
+                ),
+                scope: "node_capacity".to_string(),
+                reset_at: None,
+            });
+        }
+    };
 
     // FIX-QUOTA-ACCOUNTING: capture raw request size before any mutation and
     // resolve the authenticated key identity (also works when middleware is
@@ -426,6 +538,7 @@ async fn chat_completions(
     crate::metrics::init_metrics().mark_run_started();
     let input_msg_count = request.messages.len();
     let input_tool_count = request.tools.as_ref().map(|t| t.len()).unwrap_or(0);
+    let input_tokens_est = (content_in_bytes / 4) as u64;
     info!(
         event = "run.start",
         run_id = %run_id,
@@ -435,7 +548,18 @@ async fn chat_completions(
         mode = %mode,
         tools = input_tool_count,
         messages = input_msg_count,
-        input_bytes = content_in_bytes
+        input_bytes = content_in_bytes,
+        input_tokens_est = input_tokens_est
+    );
+    info!(
+        event = "token.input",
+        run_id = %run_id,
+        provider = %provider_id,
+        model = %resolved_model,
+        input_bytes = content_in_bytes,
+        input_tokens_est = input_tokens_est,
+        messages = input_msg_count,
+        tools = input_tool_count
     );
     let mut run_id_for_stream = Some(run_id.clone());
     let resume_mode = match mode {
@@ -487,7 +611,7 @@ async fn chat_completions(
             // usage_in/usage_out/usage_out_bytes while the stream loop mutates
             // them (E0506). A local macro expands at the call site and reads
             // the current values without holding a borrow across mutations.
-            macro_rules! record_stream_usage {
+                        macro_rules! record_stream_usage {
                 ($error:expr) => {{
                     let error: Option<String> = $error;
                     let estimated = usage_in == 0 && usage_out == 0;
@@ -496,12 +620,29 @@ async fn chat_completions(
                     } else {
                         (usage_in, usage_out)
                     };
+                    let duration_ms = usage_started.elapsed().as_millis() as u64;
+                    let status = if error.is_some() { "error" } else { "ok" };
                     record_request_usage(
                         usage_identity.as_ref(), &usage_provider, &usage_model, &usage_mode,
-                        &stream_run_id, if error.is_some() { "error" } else { "ok" }, error,
-                        usage_started.elapsed().as_millis() as u64,
+                        &stream_run_id, status, error.clone(),
+                        duration_ms,
                         in_tokens, out_tokens, estimated,
                         usage_in_bytes, usage_out_bytes, true,
+                    );
+                    info!(
+                        event = "token.output",
+                        run_id = %stream_run_id,
+                        provider = %usage_provider,
+                        model = %usage_model,
+                        prompt_tokens = in_tokens,
+                        completion_tokens = out_tokens,
+                        total_tokens = (in_tokens + out_tokens),
+                        input_bytes = usage_in_bytes,
+                        output_bytes = usage_out_bytes,
+                        estimated = estimated,
+                        duration_ms = duration_ms,
+                        status = status,
+                        error = ?error
                     );
                 }};
             }
@@ -772,24 +913,30 @@ async fn chat_completions(
                 if resume_mode.is_some() && e.code() == "tool_already_resolved" {
                     crate::metrics::init_metrics().record_resume("conflict");
                 }
+                let duration_ms = request_started.elapsed().as_millis() as u64;
                 // FIX-QUOTA-ACCOUNTING: failed requests still count toward RPD.
                 record_request_usage(
                     key_identity.as_ref(), &provider_id, &resolved_model, mode, &run_id,
                     "error", Some(e.code().to_string()),
-                    request_started.elapsed().as_millis() as u64,
+                    duration_ms,
                     0, 0, false, content_in_bytes, 0, false,
                 );
                 crate::metrics::init_metrics().mark_run_ended();
+                info!(event = "run.end", run_id = %run_id, status = "error", error_code = e.code(), provider = %provider_id, model = %resolved_model, duration_ms = duration_ms, input_bytes = content_in_bytes, output_bytes = 0u64);
+                info!(event = "token.output", run_id = %run_id, provider = %provider_id, model = %resolved_model, prompt_tokens = 0u64, completion_tokens = 0u64, total_tokens = 0u64, input_bytes = content_in_bytes, output_bytes = 0u64, estimated = true, duration_ms = duration_ms, status = "error", error = %e);
                 return Err(e);
             }
             Err(_) => {
+                let duration_ms = request_started.elapsed().as_millis() as u64;
                 record_request_usage(
                     key_identity.as_ref(), &provider_id, &resolved_model, mode, &run_id,
                     "error", Some("request_timeout".to_string()),
-                    request_started.elapsed().as_millis() as u64,
+                    duration_ms,
                     0, 0, false, content_in_bytes, 0, false,
                 );
                 crate::metrics::init_metrics().mark_run_ended();
+                info!(event = "run.end", run_id = %run_id, status = "error", error_code = "request_timeout", provider = %provider_id, model = %resolved_model, duration_ms = duration_ms, input_bytes = content_in_bytes, output_bytes = 0u64);
+                info!(event = "token.output", run_id = %run_id, provider = %provider_id, model = %resolved_model, prompt_tokens = 0u64, completion_tokens = 0u64, total_tokens = 0u64, input_bytes = content_in_bytes, output_bytes = 0u64, estimated = true, duration_ms = duration_ms, status = "error", error = "request_timeout");
                 return Err(AppError::Timeout);
             }
         };
@@ -818,7 +965,9 @@ async fn chat_completions(
             content_in_bytes, content_out_bytes, false,
         );
         crate::metrics::init_metrics().mark_run_ended();
-        info!(event = "run.end", run_id = %run_id, tool_calls = has_tool_calls, prompt_tokens = input_tokens, completion_tokens = output_tokens, input_bytes = content_in_bytes, output_bytes = content_out_bytes, estimated = estimated);
+        let duration_ms = request_started.elapsed().as_millis() as u64;
+        info!(event = "run.end", run_id = %run_id, tool_calls = has_tool_calls, prompt_tokens = input_tokens, completion_tokens = output_tokens, input_bytes = content_in_bytes, output_bytes = content_out_bytes, estimated = estimated, duration_ms = duration_ms);
+        info!(event = "token.output", run_id = %run_id, provider = %provider_id, model = %resolved_model, prompt_tokens = input_tokens, completion_tokens = output_tokens, total_tokens = (input_tokens + output_tokens), input_bytes = content_in_bytes, output_bytes = content_out_bytes, estimated = estimated, duration_ms = duration_ms);
         let mut res = Json(value).into_response();
         res.headers_mut().insert(
             axum::http::header::HeaderName::from_static("x-agentgate-run"),
@@ -1038,6 +1187,22 @@ fn warn_windows_path_on_non_windows_gateway(tool_name: &str, args: &str) {
     }
 }
 
+/// Normalize tool names for registry matching/emission.
+/// AionUI/9router register MCP tools with bare names (`list_nodes`) or
+/// `mcp__<server>__<tool>`. AgentGate previously emitted flattened names like
+/// `vps_list_nodes`, which the client rejected as `Unknown tool`.
+fn normalize_emitted_tool_name(name: &str) -> String {
+    let mut s = name.trim();
+    for prefix in [
+        "mcp__vps-mcp_", "mcp__vps_", "vps-mcp_", "vps_mcp_", "ssh-vps_", "vps_",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() { s = rest; break; }
+        }
+    }
+    s.to_string()
+}
+
 /// Emits a single `RunEvent` as SSE chunks. Returns the number of tool calls
 /// actually emitted to the client (0 for non-ToolCalls events). Callers use
 /// this to avoid terminating a stream with `finish_reason:"tool_calls"` when
@@ -1090,19 +1255,27 @@ async fn emit_event(
                 let name = call.function.name.clone();
                 // Normalize once: stacked MCP prefixes (agentgate_agentgate_...)
                 // and casing must not hide a legitimately registered tool.
-                let normalized =
-                    crate::bridge::BridgeServer::strip_mcp_tool_prefix(&name).to_ascii_lowercase();
-                let all_names = ctx.tool_names.iter().chain(ctx.session_tool_names.iter());
-                let registered = all_names.clone().any(|n| {
-                    crate::bridge::BridgeServer::strip_mcp_tool_prefix(n)
-                        .eq_ignore_ascii_case(&normalized)
-                });
+                let normalized = normalize_emitted_tool_name(
+                    &crate::bridge::BridgeServer::strip_mcp_tool_prefix(&name)
+                ).to_ascii_lowercase();
+                let all_names: Vec<String> = ctx.tool_names.iter()
+                    .chain(ctx.session_tool_names.iter())
+                    .cloned()
+                    .collect();
+                let registered_name = all_names.iter().find(|n| {
+                    normalize_emitted_tool_name(
+                        &crate::bridge::BridgeServer::strip_mcp_tool_prefix(n)
+                    ).eq_ignore_ascii_case(&normalized)
+                }).cloned();
+                let registered = registered_name.is_some();
                 // A CLI built-in (e.g. opencode's `Bash`) may be the local
                 // equivalent of a client tool with a different name (AionUI
                 // registers `ExecCommand`, GitHub Copilot registers `execute`).
                 // Map it to the client-registered name instead of dropping it,
                 // so the client can execute the call under a tool it knows.
-                let mut emitted_name = name.clone();
+                // Emit the exact name the client registered, so the tool_call
+                // resolves in the client's registry (9router-style passthrough).
+                let mut emitted_name = registered_name.clone().unwrap_or_else(|| name.clone());
                 if !registered {
                     let aliases: &[&str] = match normalized.as_str() {
                         "bash" | "shell" | "execute" | "exec" =>
@@ -1114,7 +1287,7 @@ async fn emit_event(
                         _ => &[],
                     };
                     if let Some(client_name) = aliases.iter().find_map(|alias| {
-                        all_names.clone().find(|n| n.eq_ignore_ascii_case(alias))
+                        all_names.iter().find(|n| n.eq_ignore_ascii_case(alias)).cloned()
                     }) {
                         emitted_name = client_name.clone();
                         tracing::info!(tool = %name, mapped_to = %emitted_name,
@@ -1738,3 +1911,207 @@ mod windows_path_warning_tests {
 
 
 
+
+
+fn cluster_auth_ok(headers: &HeaderMap, cfg: &crate::config::Config) -> bool {
+    // If no tokens configured, allow (local/dev). In production set tokens.
+    let join = cfg.cluster.join_token.as_deref().unwrap_or("").trim();
+    let node = cfg.cluster.node_auth_token.as_deref().unwrap_or("").trim();
+    if join.is_empty() && node.is_empty() { return true; }
+    let auth = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let token = auth.strip_prefix("Bearer ").unwrap_or("").trim();
+    if token.is_empty() { return false; }
+    (!join.is_empty() && token == join) || (!node.is_empty() && token == node)
+}
+
+async fn cluster_join(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::cluster::JoinRequest>,
+) -> Result<Json<crate::cluster::JoinResponse>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError("cluster join accepted only on master".to_string()));
+    }
+    if !cluster_auth_ok(&headers, &cfg) {
+        return Err(AppError::ProviderError("unauthorized cluster join".to_string()));
+    }
+    if cfg.cluster.tailscale_only && !(crate::cluster::is_tailscale_url(&req.url) || crate::cluster::is_loopback_url(&req.url)) {
+        return Err(AppError::ProviderError("tailscale_only: node url must be tailscale/loopback".to_string()));
+    }
+    let rec = registry.cluster.upsert_node(req).await;
+    info!(event="cluster.join", node_id=%rec.id, url=%rec.url, "node joined");
+    Ok(Json(crate::cluster::JoinResponse {
+        ok: true,
+        master_node_id: cfg.cluster.master.self_node_id.clone(),
+        heartbeat_interval_secs: 10,
+    }))
+}
+
+async fn cluster_heartbeat(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::cluster::HeartbeatRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError("cluster heartbeat accepted only on master".to_string()));
+    }
+    if !cluster_auth_ok(&headers, &cfg) {
+        return Err(AppError::ProviderError("unauthorized cluster heartbeat".to_string()));
+    }
+    let ok = registry.cluster.heartbeat(req.clone()).await;
+    if !ok {
+        return Err(AppError::ProviderError("unknown node; re-join required".to_string()));
+    }
+    Ok(Json(serde_json::json!({"ok": true, "node_id": req.id})))
+}
+
+async fn cluster_nodes(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode == "master" && !cluster_auth_ok(&headers, &cfg) {
+        // allow local visibility when no token configured; cluster_auth_ok already handles that
+        return Err(AppError::ProviderError("unauthorized".to_string()));
+    }
+    let nodes = registry.cluster.list_nodes().await;
+    Ok(Json(serde_json::json!({"mode": cfg.cluster.mode, "node_id": cfg.cluster.node_id, "nodes": nodes})))
+}
+
+async fn cluster_drain_node(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError("cluster drain accepted only on master".to_string()));
+    }
+    if !cluster_auth_ok(&headers, &cfg) {
+        return Err(AppError::ProviderError("unauthorized".to_string()));
+    }
+    let ok = registry.cluster.set_drained(&id, true).await;
+    if !ok { return Err(AppError::ProviderError("unknown node".to_string())); }
+    info!(event="cluster.node.drained", node_id=%id);
+    Ok(Json(serde_json::json!({"ok": true, "id": id, "drained": true})))
+}
+
+async fn cluster_enable_node(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError("cluster enable accepted only on master".to_string()));
+    }
+    if !cluster_auth_ok(&headers, &cfg) {
+        return Err(AppError::ProviderError("unauthorized".to_string()));
+    }
+    let ok = registry.cluster.set_drained(&id, false).await;
+    if !ok { return Err(AppError::ProviderError("unknown node".to_string())); }
+    info!(event="cluster.node.enabled", node_id=%id);
+    Ok(Json(serde_json::json!({"ok": true, "id": id, "drained": false})))
+}
+
+async fn cluster_status(
+    State(registry): State<Arc<ServiceRegistry>>,
+) -> Result<Json<crate::cluster::ClusterStatus>, AppError> {
+    Ok(Json(registry.cluster.status().await))
+}
+
+/// FIX-CLUSTER-MODEL-PROPAGATION: receive a model-disabled notice.
+/// - Worker (mode=node): applies it to local quota state (unless it
+///   originated here) and does not forward further.
+/// - Master: records it and broadcasts to every other node so all nodes
+///   stop selecting the model without each failing once first.
+async fn cluster_model_disabled(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::cluster::ModelDisabledNotice>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if !cluster_auth_ok(&headers, &cfg) {
+        return Err(AppError::ProviderError("unauthorized".to_string()));
+    }
+    let my_id = cfg.cluster.node_id.clone();
+    let mode = cfg.cluster.mode.clone();
+    let origin = req.origin_node_id.clone();
+    let changed = registry.cluster.record_model_disabled(req.clone()).await;
+    if origin.as_deref() != Some(my_id.as_str()) {
+        registry.apply_remote_model_disabled(&req.model, &req.reason, req.retry_after_unix).await;
+    }
+    if mode == "master" {
+        let nodes = registry.cluster.list_nodes().await;
+        let token = cfg.cluster.node_auth_token.clone().or_else(|| cfg.cluster.join_token.clone());
+        let notice = req.clone();
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            for n in nodes {
+                if Some(n.id.as_str()) == notice.origin_node_id.as_deref() {
+                    continue;
+                }
+                let mut rb = client
+                    .post(format!("{}/internal/cluster/model-disabled", n.url.trim_end_matches('/')))
+                    .json(&notice);
+                if let Some(t) = &token { rb = rb.bearer_auth(t); }
+                let _ = rb.send().await;
+            }
+        });
+    }
+    info!(event="cluster.model_disabled", model=%req.model, reason=%req.reason, origin=?origin, changed=changed, mode=%mode, "model-disabled notice processed");
+    Ok(Json(serde_json::json!({"ok": true, "changed": changed})))
+}
+
+
+async fn proxy_chat_to_node(
+    _registry: &Arc<ServiceRegistry>,
+    headers: &HeaderMap,
+    request: &ChatCompletionRequest,
+    target: &crate::cluster::NodeRecord,
+) -> Result<axum::response::Response, AppError> {
+    let url = format!("{}/v1/chat/completions", target.url.trim_end_matches('/'));
+    let is_stream = request.stream.unwrap_or(false);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10));
+    // Non-stream: bound total wait (provider timeout is ~60s; allow some overhead).
+    // Stream: avoid total timeout (SSE can run long); rely on node-side timeouts.
+    if !is_stream {
+        builder = builder.timeout(std::time::Duration::from_secs(90));
+    }
+    let client = builder
+        .build()
+        .map_err(|e| AppError::ProviderError(format!("cluster proxy client error: {e}")))?;
+
+    let mut rb = client.post(url).json(request).header("x-agentgate-forwarded", "1");
+    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        rb = rb.header(axum::http::header::AUTHORIZATION, auth);
+    }
+    if let Some(sid) = request.session_id.as_deref() {
+        rb = rb.header("x-session-id", sid);
+    }
+
+    let resp = rb.send().await.map_err(|e| AppError::ProviderError(format!("cluster proxy request failed: {e}")))?;
+    let status = resp.status();
+    let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut builder = axum::response::Response::builder().status(status.as_u16());
+    if !ct.is_empty() {
+        builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    builder = builder.header("x-agentgate-node", target.id.clone());
+
+    // Stream passthrough (SSE-safe): forward bytes without buffering full response.
+    use futures_util::StreamExt;
+    let stream = resp.bytes_stream().map(|chunk| {
+        chunk
+            .map(|b| axum::body::Bytes::from(b.to_vec()))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+    });
+    let body = axum::body::Body::from_stream(stream);
+    builder.body(body).map_err(|e| AppError::ProviderError(format!("cluster proxy body build failed: {e}")))
+}

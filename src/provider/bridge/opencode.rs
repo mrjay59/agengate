@@ -782,6 +782,13 @@ impl OpenCodeSession {
         client_mcp_servers: Option<&std::collections::HashMap<String, serde_json::Value>>,
     ) -> String {
         let tools_json = serde_json::to_string(tools).unwrap_or_default();
+        // Windows env blocks can truncate large AGENTGATE_SHIM_TOOLS values (>32KB).
+        // Write to a temp file and pass AGENTGATE_SHIM_TOOLS_FILE instead.
+        let tools_file = std::env::temp_dir().join(format!("agentgate-shim-tools-{}.json", session_id));
+        if let Err(e) = std::fs::write(&tools_file, &tools_json) {
+            tracing::warn!(target: "agentgate.bridge.opencode.config", session_id = %session_id, error = %e, path=%tools_file.display(), "Failed to write shim tools file; falling back to env var");
+        }
+        let tools_file_str = tools_file.to_string_lossy().to_string();
         let agentgate_bin = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "agentgate".to_string());
@@ -813,9 +820,9 @@ impl OpenCodeSession {
                         port.to_string()
                     ],
                     "environment": {
-                        "AGENTGATE_SHIM_TOOLS": tools_json.clone(),
-                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
-                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                        "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str.clone(),
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
                     },
                     "enabled": true
                 }
@@ -825,9 +832,9 @@ impl OpenCodeSession {
                     "command": agentgate_bin,
                     "args": ["mcp-shim", "--session", session_id, "--token", token, "--host", bridge_host, "--port", &port.to_string()],
                     "env": {
-                        "AGENTGATE_SHIM_TOOLS": tools_json,
-                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
-                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                        "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str,
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
                     }
                 }
             });
@@ -979,16 +986,25 @@ impl OpenCodeSession {
                         // prefix match: "vps" allows "vps-ssh", "vps_utama", "vps.mcp"
                         n.starts_with(p) && n.chars().nth(p.len()).map(|c| c == '-' || c == '_' || c == '.' || c == ':').unwrap_or(false)
                     };
-                    if !denylist.is_empty() && denylist.iter().any(|d| allow_match(d, name)) { continue; }
-                    if !allowlist.is_empty() && !allowlist.iter().any(|a| allow_match(a, name)) { continue; }
+                    if !denylist.is_empty() && denylist.iter().any(|d| allow_match(d, name)) {
+                        tracing::info!(target: "agentgate.bridge.opencode.config", server=%name, "Host MCP skipped by denylist");
+                        continue;
+                    }
+                    if !allowlist.is_empty() && !allowlist.iter().any(|a| allow_match(a, name)) {
+                        tracing::info!(target: "agentgate.bridge.opencode.config", server=%name, allowlist=?allowlist, "Host MCP skipped by allowlist");
+                        continue;
+                    }
                     if target_obj.contains_key(name) { continue; }
                     target_obj.insert(name.clone(), cfg.clone());
                     merged += 1;
+                    tracing::info!(target: "agentgate.bridge.opencode.config", server=%name, key=%key, "Host MCP merged");
                 }
             }
         }
         if merged > 0 {
             tracing::info!(target: "agentgate.bridge.opencode.config", merged, "Merged host MCP servers into injected bridge config");
+        } else {
+            tracing::info!(target: "agentgate.bridge.opencode.config", allowlist=?allowlist, denylist=?denylist, "No host MCP servers merged");
         }
         merged
     }
@@ -1015,7 +1031,17 @@ impl OpenCodeSession {
         // FIX-MCP-TOOLS: the minimal config must ALSO pass the client tool
         // schemas to the shim. Without AGENTGATE_SHIM_TOOLS the shim starts but
         // tools/list is empty, so the model never sees any bridged tool.
+        //
+        // IMPORTANT (Windows): do NOT pass the full tools JSON via env var.
+        // Large payloads (>32KB, common with 100+ tools) can exceed the Windows
+        // environment block limit and prevent opencode from launching the shim.
+        // Write to a temp file and pass AGENTGATE_SHIM_TOOLS_FILE instead.
         let tools_json = serde_json::to_string(tools).unwrap_or_default();
+        let tools_file = std::env::temp_dir().join(format!("agentgate-shim-tools-{}.json", session_id));
+        if let Err(e) = std::fs::write(&tools_file, &tools_json) {
+            tracing::warn!(target: "agentgate.bridge.opencode.config", session_id = %session_id, error = %e, path=%tools_file.display(), "Failed to write shim tools file; falling back to env var");
+        }
+        let tools_file_str = tools_file.to_string_lossy().to_string();
 
         let (mut mcp_config, mut mcp_servers_config) = if transport == "stdio_shim" {
             let mcp = serde_json::json!({
@@ -1034,9 +1060,9 @@ impl OpenCodeSession {
                         port.to_string()
                     ],
                     "environment": {
-                        "AGENTGATE_SHIM_TOOLS": tools_json.clone(),
-                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
-                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                        "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str.clone(),
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
                     },
                     "enabled": true
                 }
@@ -1046,9 +1072,9 @@ impl OpenCodeSession {
                     "command": agentgate_bin,
                     "args": ["mcp-shim", "--session", session_id, "--token", token, "--host", bridge_host, "--port", &port.to_string()],
                     "env": {
-                        "AGENTGATE_SHIM_TOOLS": tools_json,
-                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS,
-                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS,
+                        "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str,
+                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
                     }
                 }
             });
@@ -1092,10 +1118,14 @@ impl OpenCodeSession {
             // Client MCP servers come from the active AionUI/client request (usually small).
             // Merge them so client-side MCP tools work in free-model bridge mode.
             // Denylist still applies; allowlist is applied only when explicitly set.
+            let client_names: Vec<String> = client_mcp_servers.map(|m| m.keys().cloned().collect()).unwrap_or_default();
+            tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, client_mcp_count=client_names.len(), client_mcp_names=?client_names, "Client MCP passthrough requested");
             let merged = Self::merge_client_mcp_servers(&mut mcp_config, &mut mcp_servers_config, client_mcp_servers, passthrough_mcp_allowlist, passthrough_mcp_denylist);
             if merged > 0 {
                 tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, merged, "Client MCP passthrough enabled in minimal free-model config");
             }
+        } else {
+            tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, "Client MCP passthrough disabled");
         }
 
         // FIX-TOOMANY-TOOLS: disable overlapping OpenCode built-ins in free mode.
@@ -1122,6 +1152,12 @@ impl OpenCodeSession {
             "tools": tools_map
         });
 
+        let mcp_keys: Vec<String> = config
+            .get("mcp")
+            .and_then(|v| v.as_object())
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        tracing::info!(target: "agentgate.bridge.opencode.config", session_id = %session_id, mcp_keys=?mcp_keys, "Minimal free-model config ready");
         config.to_string()
     }
 

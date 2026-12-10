@@ -655,7 +655,20 @@ pub fn canonical_tool_name(name: &str) -> String {
     // they must NOT be remapped to opencode built-in names (bash/read/...).
     // Remapping caused collisions (e.g. execCommand -> bash) that hid the
     // bridged tool from the model. Keep the client name as-is.
-    name.trim().to_string()
+    // FIX-AIONUI-TOOL-PREFIX: AION CLI / AionUI MCP registry uses the bare tool
+    // name (`list_nodes`, `system_info`) or namespaced `mcp__<server>__<tool>`.
+    // AgentGate was emitting flattened names (`vps_list_nodes`) which the
+    // client cannot resolve -> "Unknown tool". Strip known server prefixes so
+    // emitted tool_calls match the client registry (same as 9router path).
+    let trimmed = name.trim();
+    for prefix in ["vps-mcp_", "vps_mcp_", "ssh-vps_", "vps_"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn unalias_tool_calls(

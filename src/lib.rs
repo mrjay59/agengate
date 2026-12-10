@@ -1,4 +1,4 @@
-pub mod api;
+﻿pub mod api;
 pub mod bridge;
 pub mod config;
 pub mod doctor;
@@ -16,6 +16,7 @@ pub mod metrics;
 pub mod keystore;
 pub mod admin;
 pub mod transport;
+pub mod cluster;
 
 pub type Result<T> = anyhow::Result<T>;
 

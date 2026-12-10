@@ -633,53 +633,57 @@ impl BridgeServer {
     /// Candidate tool names to try when resolving MCP-namespaced names.
     /// Order: original, then progressively de-prefixed forms.
     pub fn tool_name_candidates(name: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut push_unique = |s: String| {
+        fn push_unique(out: &mut Vec<String>, s: String) {
             if !s.is_empty() && !out.iter().any(|x: &String| x == &s) {
                 out.push(s);
             }
-        };
-        push_unique(name.to_string());
-        let mut cur = name.to_string();
-        for _ in 0..4 {
-            let stripped = cur
-                .strip_prefix("agentgate__")
-                .or_else(|| cur.strip_prefix("agentgate_"))
-                .map(|s| s.to_string());
-            match stripped {
-                Some(s) if !s.is_empty() && s != cur => {
-                    push_unique(s.clone());
-                    cur = s;
-                }
-                _ => break,
-            }
         }
-        // Also handle case-only prefix variants defensively (e.g. AgentGate_Glob).
-        let lower = name.to_lowercase();
-        let is_execute_variant = lower == "execute" || lower == "execcommand" || lower == "exec_command" || lower == "bash" || lower == "shell" || lower == "sh";
-        if lower != name {
-            push_unique(lower.clone());
-            let mut cur2 = lower;
+        fn push_deprefixed(out: &mut Vec<String>, raw: &str) {
+            // Known agentgate prefixes first (stacked prefixes happen in replay/resume).
+            let mut cur = raw.to_string();
             for _ in 0..4 {
-                let stripped = cur2
+                let stripped = cur
                     .strip_prefix("agentgate__")
-                    .or_else(|| cur2.strip_prefix("agentgate_"))
+                    .or_else(|| cur.strip_prefix("agentgate_"))
                     .map(|s| s.to_string());
                 match stripped {
-                    Some(s) if !s.is_empty() && s != cur2 => {
-                        push_unique(s.clone());
-                        cur2 = s;
+                    Some(s) if !s.is_empty() && s != cur => {
+                        push_unique(out, s.clone());
+                        cur = s;
                     }
                     _ => break,
                 }
             }
+            // Generic MCP namespace candidates: server__tool, server.tool, server_tool.
+            // Only candidates; normalize_tool_name accepts them only if they match session tools.
+            if let Some((_, rest)) = raw.split_once("__") { push_unique(out, rest.to_string()); }
+            if let Some((_, rest)) = raw.split_once('.') { push_unique(out, rest.to_string()); }
+            if let Some((_, rest)) = raw.split_once('_') { push_unique(out, rest.to_string()); }
+            // Also try stripping one namespace segment from lowercased form.
+            let lower = raw.to_lowercase();
+            if lower != raw {
+                push_unique(out, lower.clone());
+                if let Some((_, rest)) = lower.split_once("__") { push_unique(out, rest.to_string()); }
+                if let Some((_, rest)) = lower.split_once('.') { push_unique(out, rest.to_string()); }
+                if let Some((_, rest)) = lower.split_once('_') { push_unique(out, rest.to_string()); }
+            }
         }
-        // Fallback candidates for execute variants → exec_command (AionUI ExecCommand is proven working)
+
+        let mut out = Vec::new();
+        push_unique(&mut out, name.to_string());
+        push_deprefixed(&mut out, name);
+        // Also handle case-only prefix variants defensively (e.g. AgentGate_Glob).
+        let lower = name.to_lowercase();
+        let is_execute_variant = lower == "execute" || lower == "execcommand" || lower == "exec_command" || lower == "bash" || lower == "shell" || lower == "sh";
+        if lower != name {
+            push_deprefixed(&mut out, &lower);
+        }
+        // Fallback candidates for execute variants -> exec_command (AionUI ExecCommand is proven working)
         if is_execute_variant {
-            push_unique("exec_command".to_string());
-            push_unique("ExecCommand".to_string());
-            push_unique("execcommand".to_string());
-            push_unique("execute".to_string());
+            push_unique(&mut out, "exec_command".to_string());
+            push_unique(&mut out, "ExecCommand".to_string());
+            push_unique(&mut out, "execcommand".to_string());
+            push_unique(&mut out, "execute".to_string());
         }
         out
     }

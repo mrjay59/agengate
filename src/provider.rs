@@ -1,4 +1,5 @@
-use crate::config::ProviderConfig;
+use crate::config::{Config, ProviderConfig};
+use serde_json;
 pub mod combo;
 pub mod http;
 pub mod mappings;
@@ -6,6 +7,7 @@ use crate::provider::bridge::BridgeSession as ProviderBridgeSession;
 use crate::reasoning::parser::ReasoningParser;
 use crate::reasoning::{FinishReason, ReasoningKind, RunEvent};
 use crate::types::ChatCompletionRequest;
+use crate::types::RuntimeContext;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -209,6 +211,7 @@ pub struct CliProviderImpl {
     pub strip_ansi: bool,
     pub models: Vec<String>,
     pub is_available: bool,
+    pub runtime_ctx: Option<RuntimeContext>,
 }
 
 #[async_trait]
@@ -700,7 +703,7 @@ fn parse_cli_output(cleaned: &str) -> (String, Option<String>, Option<String>) {
 }
 
 impl CliProviderImpl {
-    pub fn new(config: ProviderConfig) -> Self {
+    pub fn new(config: ProviderConfig, runtime_ctx: Option<RuntimeContext>) -> Self {
         Self {
             id: config.id,
             bin: config.bin,
@@ -709,6 +712,7 @@ impl CliProviderImpl {
             strip_ansi: config.strip_ansi,
             models: config.models,
             is_available: false,
+            runtime_ctx,
         }
     }
 
@@ -792,18 +796,66 @@ impl CliProviderImpl {
         };
 
         // Build prompt from messages.
-        // Default strip client system prompt for isolation (consistent with bridge/native paths).
+        // FIX-SYSTEM-FORWARD: forward the client (AionUI assistant) system
+        // prompt, clipped to a bounded budget, instead of dropping it.
+        // Dropping it made assistant config (e.g. "always reply in
+        // Indonesian") silently ignored on this path.
+        let system_block: String = {
+            let joined = request
+                .messages
+                .iter()
+                .filter(|msg| msg.role == crate::types::MessageRole::System)
+                .filter_map(|msg| msg.content.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()))
+                .map(|c| c.to_string())
+                .collect::<Vec<String>>()
+                .join("\n\n");
+            if joined.is_empty() {
+                String::new()
+            } else {
+                format!("[system]\n{}\n{}\n\n", clip(&joined, 8192), TOOL_AVAILABILITY_NOTE)
+            }
+        };
         let prompt = request
             .messages
             .iter()
             .filter(|msg| msg.role != crate::types::MessageRole::System)
-            .filter_map(|msg| msg.content.clone())
+            .filter_map(|msg| msg.content.clone().map(|c| {
+                // FIX-FALSE-CLAIM-SCRUB (native path): same stale-claim
+                // replacement as render_conversation.
+                if msg.role == crate::types::MessageRole::Assistant && is_false_tool_unavailability_claim(&c) {
+                    FALSE_CLAIM_PLACEHOLDER.to_string()
+                } else {
+                    c
+                }
+            }))
             .collect::<Vec<String>>()
             .join("\n");
+        // FIX-PATH-HISTORY (native): same bounded path index as the bridge
+        // render, placed after the system block.
+        let path_block = build_path_history_block(&extract_path_history(&request.messages));
+        let prompt = match &path_block {
+            Some(b) => format!("{}{}\n\n{}", system_block, b, prompt),
+            None => format!("{}{}", system_block, prompt),
+        };
+
+        let mut prompt = prompt;
+        if let Some(ctx) = &self.runtime_ctx {
+            let ctx_block = format!("[runtime_context]\n{}\n[/runtime_context]\n\n", serde_json::to_string_pretty(ctx).unwrap_or_default());
+            prompt = format!("{}{}", ctx_block, prompt);
+        }
+        // FIX-SESSION-HISTORY-POINTER (native): same pointer as bridge path.
+        if let Some(pointer) = session_history_pointer(request.cwd.as_deref().unwrap_or("")) {
+            prompt = format!("{}\n\n{}", pointer, prompt);
+        }
+
 
         let use_stdin = cmd_template.contains(&"--prompt-stdin".to_string())
             || !cmd_template.iter().any(|arg| arg.contains("{prompt}"))
-            || prompt.len() > 2000; // Avoid Windows CLI argument limits.
+            || prompt.len() > 2000 // Avoid Windows CLI argument limits.
+            // FIX-PROMPT-STDIN: multi-line prompts passed as a CLI argument are
+            // truncated at the first newline by the Windows .cmd shim
+            // (only "[system]" reached opencode). Stdin is newline-safe.
+            || prompt.contains('\n');
 
         // Replace placeholders {model} and {prompt}; the --prompt-stdin marker
         // is a config-level directive, not an argument for the CLI.
@@ -1188,11 +1240,144 @@ pub fn bridge_turn_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+
+
 /// Render an OpenAI conversation into a single prompt for CLI agents.
 ///
 /// Unlike a naive `content.join("\n")`, this keeps system instructions,
 /// assistant tool calls, and `role:"tool"` results so a resumed/replayed run
 /// can continue correctly (spec §7.5, §11.2).
+/// FIX-TOOL-AVAILABILITY-NOTE: appended to rendered prompts (bridge + native)
+/// to counter stale assistant claims in long histories ("no local exec tool,
+/// run this manually in PowerShell") that make the model refuse working
+/// bridged tools (ExecCommand/Read/Glob/...) turn after turn.
+const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls).";
+
+/// FIX-FALSE-CLAIM-SCRUB: stale assistant turns that falsely claim local
+/// tools are unavailable ("Tidak ada tool execCommand lokal…", "Tak bisa
+/// eksekusi lokal", "jalankan manual di PowerShell") poison every later
+/// rendered prompt — the model pattern-matches its own prior refusal
+/// instead of the actual tool list. Replace such rendered content with a
+/// neutral placeholder (original client history is untouched).
+fn is_false_tool_unavailability_claim(text: &str) -> bool {
+    let l = text.to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "tidak ada tool `execcommand`",
+        "tidak ada tool execcommand",
+        "no local exec tool",
+        "tak bisa eksekusi lokal",
+        "tidak bisa eksekusi lokal",
+        "tool tersedia hanya untuk vps",
+        "hanya lewat vps",
+        "jalankan manual di powershell",
+        "paste langsung di powershell",
+        "this is a conversational ai environment",
+        "bukan ide/terminal lokal",
+    ];
+    PATTERNS.iter().any(|p| l.contains(p))
+}
+
+const FALSE_CLAIM_PLACEHOLDER: &str = "[assistant message omitted: incorrect claim that local tools are unavailable]";
+
+/// FIX-PATH-HISTORY: extract absolute paths mentioned anywhere in the
+/// conversation (user text, assistant tool-call arguments, tool results),
+/// de-duplicated in first-seen order. Session scratch dirs are excluded.
+fn extract_paths_from_text(text: &str, out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>) {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?:[A-Za-z]:\\[^\s"'`<>|*?]+|(?:/project-ai|/root|/home|/tmp|/srv|/opt|/var|/etc|/usr)/[^\s"'`<>|*?]*|~/[^\s"'`<>|*?]+)"#)
+            .expect("valid path history regex")
+    });
+    for m in re.find_iter(text) {
+        let p = m.as_str().trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}'));
+        if p.len() < 3 {
+            continue;
+        }
+        let low = p.to_lowercase();
+        if low.contains("aionrs-temp") || low.contains("agentgate\\sessions") || low.contains("agentgate-shim-tools") {
+            continue;
+        }
+        if seen.insert(low) {
+            out.push(p.to_string());
+        }
+    }
+}
+
+fn extract_path_history(messages: &[crate::types::ChatMessage]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for msg in messages {
+        if let Some(c) = &msg.content {
+            extract_paths_from_text(c, &mut out, &mut seen);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            for call in calls {
+                extract_paths_from_text(&call.function.arguments, &mut out, &mut seen);
+            }
+        }
+    }
+    out
+}
+
+/// Build the bounded `[path_history]` block (newest paths kept within cap).
+fn build_path_history_block(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    const CAP: usize = 2048;
+    let mut chosen: Vec<&String> = Vec::new();
+    let mut used = 0usize;
+    for p in paths.iter().rev() {
+        let cost = p.len() + 3;
+        if used + cost > CAP {
+            break;
+        }
+        used += cost;
+        chosen.push(p);
+    }
+    chosen.reverse();
+    if chosen.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[path_history]\n{}",
+        chosen.iter().map(|p| format!("- {}", p)).collect::<Vec<_>>().join("\n")
+    ))
+}
+
+/// FIX-SESSION-HISTORY-POINTER: derive the on-disk location of the full
+/// AionUI conversation history from the client cwd hint
+/// (`...\aionrs-temp-<id>`) so the model can search older messages itself
+/// when they fall outside the token-saver history window. Returns None
+/// when the cwd does not look like an AionUI temp conversation dir.
+fn session_history_pointer(cwd_hint: &str) -> Option<String> {
+    let marker = "aionrs-temp-";
+    let idx = cwd_hint.find(marker)?;
+    let id: String = cwd_hint[idx + marker.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    if id.is_empty() {
+        return None;
+    }
+    let home = dirs::home_dir()?;
+    let state = home
+        .join("AppData")
+        .join("Roaming")
+        .join("AionUi")
+        .join("aionui")
+        .join("aionrs-sessions")
+        .join("sessions")
+        .join(&id)
+        .join("state.json");
+    Some(format!(
+        "[session_history]\nFull conversation history for this session is stored at: {}\nIf a detail you need is not in the visible messages above, search that file with your local file tools (Read/Grep/ExecCommand) instead of asking the user to repeat it.",
+        state.display()
+    ))
+}
+
 pub fn render_conversation(
     messages: &[crate::types::ChatMessage],
     max_prompt_chars: Option<usize>,
@@ -1205,9 +1390,9 @@ pub fn render_conversation(
     // user/assistant *content* was charged; tool-call arguments (110 KB in the
     // field) and every tool result (up to 256 KB each) were appended verbatim,
     // so replay prompts grew without bound until the 120 s turn timeout.
-    let budget = max_prompt_chars.unwrap_or(64_000);
+    let budget = max_prompt_chars.unwrap_or(24_000);
     // A single giant result must not crowd out the rest of the conversation.
-    let per_part = max_result_bytes.unwrap_or(262_144).min(16_384);
+    let per_part = max_result_bytes.unwrap_or(32768).min(8_192);
     let history_window = max_history_messages.unwrap_or(0);
     let windowed_messages: &[crate::types::ChatMessage] = if history_window > 0 && messages.len() > history_window {
         &messages[messages.len() - history_window..]
@@ -1215,11 +1400,60 @@ pub fn render_conversation(
         messages
     };
 
+    // FIX-CONTEXT-PIN: in long sessions the last-N window drops the original
+    // user task, leaving only a [tool result] block as the newest context.
+    // Weak free models then echo the raw tool output as their final answer
+    // and the turn stops ("raw content, connection cut, nothing continues").
+    // Pin the first user task (bounded clip) into the rendered prompt and
+    // reserve budget for both the pin and the continuation nudge below.
+    let window_start_idx = messages.len() - windowed_messages.len();
+    let pinned_task: Option<String> = if window_start_idx > 0 {
+        messages.iter().take(window_start_idx)
+            .filter(|m| matches!(m.role, MessageRole::User))
+            .find_map(|m| m.content.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()))
+            .map(|c| format!("[user task]\n{}", clip(c, 4096)))
+    } else {
+        None
+    };
+    // FIX-SYSTEM-FORWARD (bridge): forward client/AionUI assistant system
+    // messages (clipped, budget-reserved, pinned like the user task) instead
+    // of dropping them. Dropping made assistant config (language, rule
+    // lists) silently ignored when routed through agentgate.
+    let pinned_system: Option<String> = {
+        let joined = messages.iter()
+            .filter(|m| matches!(m.role, MessageRole::System))
+            .filter_map(|m| m.content.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()))
+            .map(|c| c.to_string())
+            .collect::<Vec<String>>()
+            .join("\n\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(format!("[system]\n{}", clip(&joined, 8192)))
+        }
+    };
+    // FIX-PATH-HISTORY: bounded index of every absolute path mentioned in
+    // the conversation, so the model can find paths again even when the
+    // history window (token saver) has dropped the messages containing them.
+    let path_history_block = build_path_history_block(&extract_path_history(messages));
+    let continue_nudge: Option<&str> = match messages.last() {
+        Some(m) if matches!(m.role, MessageRole::Tool) => Some(
+            "\n\n[system] Continue the user's task using the tool result above. Do not repeat raw tool output as your final answer; analyze it and continue.",
+        ),
+        _ => None,
+    };
+    let reserved = pinned_task.as_ref().map(|p| p.len() + 2).unwrap_or(0)
+        + pinned_system.as_ref().map(|p| p.len() + 2).unwrap_or(0)
+        + path_history_block.as_ref().map(|p| p.len() + 2).unwrap_or(0)
+        + continue_nudge.map(|n| n.len()).unwrap_or(0)
+        + TOOL_AVAILABILITY_NOTE.len();
+
     let blocks: Vec<String> = windowed_messages
         .iter()
         .filter_map(|msg| {
             let block = match msg.role {
-                // FIX-PROMPT-01: strip system messages by default.
+                // System messages are collected separately as pinned_system
+                // (FIX-SYSTEM-FORWARD) and emitted once at the top, not per-block.
                 MessageRole::System => return None,
                 MessageRole::User => {
                     let content = msg.content.as_deref()?.trim();
@@ -1241,7 +1475,15 @@ pub fn render_conversation(
                         }
                     }
                     if let Some(content) = msg.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                        parts.push(format!("[assistant]\n{}", content.trim()));
+                        // FIX-FALSE-CLAIM-SCRUB: replace stale false
+                        // tool-unavailability claims so they stop poisoning
+                        // later turns (see is_false_tool_unavailability_claim).
+                        let rendered = if is_false_tool_unavailability_claim(content) {
+                            FALSE_CLAIM_PLACEHOLDER
+                        } else {
+                            content.trim()
+                        };
+                        parts.push(format!("[assistant]\n{}", rendered));
                     }
                     if parts.is_empty() {
                         return None;
@@ -1266,7 +1508,7 @@ pub fn render_conversation(
     // truncation (the old code broke out of a forward loop and dropped the
     // tail, i.e. exactly the messages that mattered).
     let mut start = blocks.len();
-    let mut used = 0usize;
+    let mut used = reserved;
     for (i, block) in blocks.iter().enumerate().rev() {
         let cost = block.len() + 1; // +1 for the joining newline
         if used + cost <= budget {
@@ -1286,6 +1528,18 @@ pub fn render_conversation(
             dropped_total, history_window, budget
         ));
     }
+    if let Some(pinned) = &pinned_task {
+        out.push_str(pinned);
+        out.push_str("\n\n");
+    }
+    if let Some(pinned) = &pinned_system {
+        out.push_str(pinned);
+        out.push_str("\n\n");
+    }
+    if let Some(block) = &path_history_block {
+        out.push_str(block);
+        out.push_str("\n\n");
+    }
     if start < blocks.len() {
         // A single newest block can still exceed the budget on its own.
         let mut first = blocks[start].clone();
@@ -1298,6 +1552,10 @@ pub fn render_conversation(
             out.push_str(block);
         }
     }
+    if let Some(nudge) = continue_nudge {
+        out.push_str(nudge);
+    }
+    out.push_str(TOOL_AVAILABILITY_NOTE);
     out
 }
 
@@ -1342,6 +1600,40 @@ fn tool_prompt_instructions(tools: &[crate::types::ToolDefinition]) -> String {
 struct PersistentSession {
     session: Arc<dyn crate::provider::bridge::BridgeSession + Send + Sync>,
     created_at: std::time::Instant,
+}
+
+/// FIX-ORPHAN-CLI: if the streaming future is aborted (client cancel in
+/// AionUI -> service calls `provider_task.abort()`), the inline cleanup after
+/// the event loop never runs and the keep-alive CLI child keeps generating
+/// against the upstream provider (observed as 9Router activity after the UI
+/// disconnected). This guard closes the session on drop unless disarmed once
+/// the normal completion-cleanup task has been spawned.
+struct StreamSessionCleanupGuard {
+    session: Option<Arc<dyn crate::provider::bridge::BridgeSession + Send + Sync>>,
+    persistent_sessions: Option<Arc<tokio::sync::RwLock<HashMap<String, PersistentSession>>>>,
+    session_id: String,
+    armed: bool,
+}
+
+impl Drop for StreamSessionCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(session) = self.session.take() else { return };
+        let persistent = self.persistent_sessions.take();
+        let sid = self.session_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(map) = persistent {
+                    let mut sessions = map.write().await;
+                    sessions.remove(&sid);
+                }
+                tracing::info!(target: "bridge.cli", session_id = %sid, "stream aborted; closing CLI session (orphan guard)");
+                let _ = session.close().await;
+            });
+        }
+    }
 }
 
 /// Maximum number of persistent provider sessions kept alive. Beyond this,
@@ -1401,6 +1693,7 @@ pub struct BridgeCliProvider {
     max_prompt_chars: usize,
     max_result_bytes: usize,
     max_history_messages: usize,
+    pub runtime_ctx: Option<RuntimeContext>,
 }
 
 /// Parse a keep_alive value into a duration. Accepts "10m", "600s", "600",
@@ -1513,8 +1806,9 @@ impl BridgeCliProvider {
         config: crate::config::ProviderConfig,
         bridge_config: Option<&crate::config::BridgeConfig>,
         limits: Option<&crate::config::LimitsConfig>,
+        runtime_ctx: Option<RuntimeContext>,
     ) -> Option<Self> {
-        Self::with_bridge(config, None, bridge_config, limits)
+        Self::with_bridge(config, None, bridge_config, limits, runtime_ctx)
     }
 
     /// Create a bridge provider bound to the shared `BridgeServer` so each run
@@ -1524,6 +1818,7 @@ impl BridgeCliProvider {
         bridge: Option<Arc<crate::bridge::BridgeServer>>,
         bridge_config: Option<&crate::config::BridgeConfig>,
         limits: Option<&crate::config::LimitsConfig>,
+        runtime_ctx: Option<RuntimeContext>,
     ) -> Option<Self> {
         // Determine which bridge factory to use based on provider ID
         let factory = create_bridge_factory_v2(&config.id)?;
@@ -1571,6 +1866,7 @@ impl BridgeCliProvider {
             max_prompt_chars,
             max_result_bytes,
             max_history_messages,
+            runtime_ctx,
         })
     }
 
@@ -1765,6 +2061,7 @@ pub fn build_cli_provider(
     bridge: Option<Arc<crate::bridge::BridgeServer>>,
     bridge_config: Option<&crate::config::BridgeConfig>,
     limits: Option<&crate::config::LimitsConfig>,
+    runtime_ctx: Option<RuntimeContext>,
 ) -> Box<dyn CliProvider + Send + Sync> {
     // Ollama uses HTTP native by default; only `ollama_mode = "cli"` opts into
     // the bridge adapter (spec_ollama-cli.md) which uses `ollama run` via MCP bridge.
@@ -1779,11 +2076,12 @@ pub fn build_cli_provider(
         if cfg.id == "ollama" && cfg.bin.is_none() {
             cfg.bin = Some("ollama".to_string());
         }
-        if let Some(bp) = BridgeCliProvider::with_bridge(cfg, bridge, bridge_config, limits) {
+        let runtime_ctx_clone = runtime_ctx.clone();
+        if let Some(bp) = BridgeCliProvider::with_bridge(cfg, bridge, bridge_config, limits, runtime_ctx_clone) {
             return Box::new(bp);
         }
     }
-    Box::new(CliProviderImpl::new(config.clone()))
+    Box::new(CliProviderImpl::new(config.clone(), runtime_ctx))
 }
 
 #[async_trait]
@@ -1910,6 +2208,16 @@ impl CliProvider for BridgeCliProvider {
             let include_builtins = !self.limits.minimal_toolset && !is_free_model;
             if include_builtins {
                 tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
+            } else {
+                // Always expose the two cheap local discovery tools even for free
+                // models: without them the agent cannot enumerate local skills/MCP.
+                for t in crate::bridge::agentgate_builtin_tools() {
+                    if t.name == "skill_local" || t.name == "check_mcp_local" || t.name == "glob" {
+                        if !tool_schemas.iter().any(|x| x.name == t.name) {
+                            tool_schemas.push(t);
+                        }
+                    }
+                }
             }
             let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
@@ -1976,7 +2284,7 @@ impl CliProvider for BridgeCliProvider {
                 self.stored_opencode_session(&session_id).await
             };
 
-            // FIX-PROMPT-01: Default strip system prompt — do not forward to CLI
+            // FIX-PROMPT-01: Client system prompt is forwarded clipped via render_conversation pin; do not add --system
             // System messages are skipped in render_conversation (see function)
             let bridge_config = BridgeConfig {
                 host: "127.0.0.1".to_string(),
@@ -2056,6 +2364,50 @@ impl CliProvider for BridgeCliProvider {
                 Some(self.max_result_bytes),
                 Some(self.max_history_messages),
             );
+        }
+        // T2: Inject RuntimeContext JSON block so CLI agent knows workspace/logs/node.
+        let mut rc = self.runtime_ctx.clone().unwrap_or_else(|| Config::default().get_runtime_context());
+        // Prefer dynamic client-provided path hints (AionUI/request) over static process cwd.
+        if let Some(cwd) = request.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rc.cwd = cwd.to_string();
+            if rc.workspace_root.trim().is_empty() { rc.workspace_root = cwd.to_string(); }
+        }
+        if let Some(ws) = request.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rc.workspace_root = ws.to_string();
+            // AION CLI sets cwd to the temp session folder even when it sends
+            // the real workspace_root. Always prefer the user workspace.
+            rc.cwd = ws.to_string();
+        }
+        // Heuristic: extract path from messages when client didn't send explicit field.
+        if request.cwd.is_none() && request.workspace_root.is_none() {
+            for m in request.messages.iter().rev() {
+                if let Some(text) = m.content.as_deref() {
+                    for line in text.lines() {
+                        let l = line.trim();
+                        let v = l.strip_prefix("Working directory:")
+                            .or_else(|| l.strip_prefix("cwd:"))
+                            .or_else(|| l.strip_prefix("Workspace:"))
+                            .or_else(|| l.strip_prefix("workspace:"));
+                        if let Some(v) = v {
+                            let v = v.trim().trim_matches('"').trim_matches('`');
+                            if !v.is_empty() {
+                                rc.cwd = v.to_string();
+                                if rc.workspace_root.is_empty() { rc.workspace_root = v.to_string(); }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ctx = serde_json::to_string_pretty(&rc).unwrap_or_default();
+        if !user_message.starts_with("[runtime_context]") {
+            user_message = format!("[runtime_context]\n{}\n[/runtime_context]\n\n{}", ctx, user_message);
+        }
+        // FIX-SESSION-HISTORY-POINTER: point the model at the full on-disk
+        // conversation history so it can recover details outside the window.
+        if let Some(pointer) = session_history_pointer(&rc.cwd) {
+            user_message = format!("{}\n\n{}", pointer, user_message);
         }
         let prompt_bytes = user_message.len() as u64;
         crate::metrics::init_metrics().observe_prompt_bytes(&self.id, &model, prompt_bytes);
@@ -2276,6 +2628,16 @@ impl CliProvider for BridgeCliProvider {
             let include_builtins = !self.limits.minimal_toolset && !is_free_model;
             if include_builtins {
                 tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
+            } else {
+                // Always expose the two cheap local discovery tools even for free
+                // models: without them the agent cannot enumerate local skills/MCP.
+                for t in crate::bridge::agentgate_builtin_tools() {
+                    if t.name == "skill_local" || t.name == "check_mcp_local" || t.name == "glob" {
+                        if !tool_schemas.iter().any(|x| x.name == t.name) {
+                            tool_schemas.push(t);
+                        }
+                    }
+                }
             }
             let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
@@ -2342,7 +2704,7 @@ impl CliProvider for BridgeCliProvider {
                 self.stored_opencode_session(&session_id).await
             };
 
-            // FIX-PROMPT-01: Default strip system prompt — do not forward to CLI
+            // FIX-PROMPT-01: Client system prompt is forwarded clipped via render_conversation pin; do not add --system
             // System messages are skipped in render_conversation (see function)
             let bridge_config = BridgeConfig {
                 host: "127.0.0.1".to_string(),
@@ -2422,6 +2784,50 @@ impl CliProvider for BridgeCliProvider {
                 Some(self.max_result_bytes),
                 Some(self.max_history_messages),
             );
+        }
+        // T2: Inject RuntimeContext JSON block so CLI agent knows workspace/logs/node.
+        let mut rc = self.runtime_ctx.clone().unwrap_or_else(|| Config::default().get_runtime_context());
+        // Prefer dynamic client-provided path hints (AionUI/request) over static process cwd.
+        if let Some(cwd) = request.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rc.cwd = cwd.to_string();
+            if rc.workspace_root.trim().is_empty() { rc.workspace_root = cwd.to_string(); }
+        }
+        if let Some(ws) = request.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rc.workspace_root = ws.to_string();
+            // AION CLI sets cwd to the temp session folder even when it sends
+            // the real workspace_root. Always prefer the user workspace.
+            rc.cwd = ws.to_string();
+        }
+        // Heuristic: extract path from messages when client didn't send explicit field.
+        if request.cwd.is_none() && request.workspace_root.is_none() {
+            for m in request.messages.iter().rev() {
+                if let Some(text) = m.content.as_deref() {
+                    for line in text.lines() {
+                        let l = line.trim();
+                        let v = l.strip_prefix("Working directory:")
+                            .or_else(|| l.strip_prefix("cwd:"))
+                            .or_else(|| l.strip_prefix("Workspace:"))
+                            .or_else(|| l.strip_prefix("workspace:"));
+                        if let Some(v) = v {
+                            let v = v.trim().trim_matches('"').trim_matches('`');
+                            if !v.is_empty() {
+                                rc.cwd = v.to_string();
+                                if rc.workspace_root.is_empty() { rc.workspace_root = v.to_string(); }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ctx = serde_json::to_string_pretty(&rc).unwrap_or_default();
+        if !user_message.starts_with("[runtime_context]") {
+            user_message = format!("[runtime_context]\n{}\n[/runtime_context]\n\n{}", ctx, user_message);
+        }
+        // FIX-SESSION-HISTORY-POINTER: point the model at the full on-disk
+        // conversation history so it can recover details outside the window.
+        if let Some(pointer) = session_history_pointer(&rc.cwd) {
+            user_message = format!("{}\n\n{}", pointer, user_message);
         }
         let prompt_bytes = user_message.len() as u64;
         crate::metrics::init_metrics().observe_prompt_bytes(&self.id, &model, prompt_bytes);
@@ -2536,6 +2942,15 @@ impl CliProvider for BridgeCliProvider {
         let persistent_sessions_clone = self.persistent_sessions.clone();
         let keep_alive_ttl_for_cleanup = self.keep_alive_ttl;
         let bridge_turn_timeout_secs = bridge_turn_timeout();
+        // FIX-ORPHAN-CLI: armed until the normal completion-cleanup task is
+        // spawned below; if this future is aborted (client cancel), Drop
+        // closes the CLI session instead of leaving the child running.
+        let mut cleanup_guard = StreamSessionCleanupGuard {
+            session: Some(session_for_completion.clone()),
+            persistent_sessions: Some(persistent_sessions_clone.clone()),
+            session_id: session_id_for_cleanup.clone(),
+            armed: true,
+        };
 
         // Collect streaming output
         let mut collected_content = String::new();
@@ -2839,6 +3254,8 @@ impl CliProvider for BridgeCliProvider {
                 }
             }
         });
+        // Normal cleanup tasks are spawned; the drop guard must not also close.
+        cleanup_guard.armed = false;
 
         streaming_result
     }

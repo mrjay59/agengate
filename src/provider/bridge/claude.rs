@@ -367,7 +367,9 @@ impl ClaudeSession {
                     ]),
                     env: Some({
                         let mut env = HashMap::new();
-                        env.insert("AGENTGATE_SHIM_TOOLS".into(), tools_json);
+                        let tools_file = std::env::temp_dir().join(format!("agentgate-shim-tools-{}.json", session_id));
+                        let _ = std::fs::write(&tools_file, &tools_json);
+                        env.insert("AGENTGATE_SHIM_TOOLS_FILE".into(), tools_file.to_string_lossy().to_string());
                         env.insert(
                             "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS".into(),
                             crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
