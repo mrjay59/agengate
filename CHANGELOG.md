@@ -1,6 +1,6 @@
 # Changelog — AgentGate
 
-## Unreleased
+## 0.3.47 — 2026-12-11
 
 ### Token saver: turn-aware history window
 - The rendered history window no longer cuts raw last-N messages blindly: it
