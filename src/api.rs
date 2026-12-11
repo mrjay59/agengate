@@ -42,6 +42,10 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         .route("/internal/cluster/nodes/:id/enable", post(cluster_enable_node))
         .route("/internal/cluster/status", get(cluster_status))
         .route("/internal/cluster/model-disabled", post(cluster_model_disabled))
+        .route("/internal/cluster/update-binary", post(cluster_update_binary).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route("/internal/cluster/rollback-binary", post(cluster_rollback_binary))
+        .route("/internal/cluster/nodes/:id/update-binary", post(cluster_master_update_binary).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route("/internal/cluster/nodes/:id/rollback-binary", post(cluster_master_rollback_binary))
         // Admin management plane (spec §8.2). All routes require admin scope
         // and return redacted payloads; see gateway::admin::authorize.
         .route("/admin/providers", get(admin_api::list_providers).post(admin_api::add_provider))
@@ -2066,6 +2070,296 @@ async fn cluster_model_disabled(
     }
     info!(event="cluster.model_disabled", model=%req.model, reason=%req.reason, origin=?origin, changed=changed, mode=%mode, "model-disabled notice processed");
     Ok(Json(serde_json::json!({"ok": true, "changed": changed})))
+}
+
+fn cluster_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.trim())
+}
+
+fn binary_update_error(e: String) -> AppError {
+    if e.starts_with("sha256 mismatch")
+        || e.contains("version check failed")
+        || e.starts_with("empty binary body")
+        || e.starts_with("missing expected")
+    {
+        AppError::BadRequest(e)
+    } else {
+        AppError::ProviderError(e)
+    }
+}
+
+fn binary_update_gate(headers: &HeaderMap, cfg: &crate::config::Config) -> Result<(), AppError> {
+    if !crate::cluster::binary_updates_allowed(cfg) {
+        return Err(AppError::Forbidden(
+            "binary update not enabled on this node (set cluster.join_token/node_auth_token, or cluster.allow_binary_update = true)".to_string(),
+        ));
+    }
+    if !cluster_auth_ok(headers, cfg) {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Node-side: receive a pushed binary (raw body + x-update-version +
+/// x-update-sha256 headers), verify, backup, swap/stage, schedule restart.
+async fn cluster_update_binary(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    binary_update_gate(&headers, &cfg)?;
+    let version = cluster_header_str(&headers, "x-update-version").unwrap_or("").to_string();
+    if version.is_empty() {
+        return Err(AppError::BadRequest("missing x-update-version header".to_string()));
+    }
+    let sha = cluster_header_str(&headers, "x-update-sha256").unwrap_or("").to_string();
+    if sha.is_empty() {
+        return Err(AppError::BadRequest("missing x-update-sha256 header".to_string()));
+    }
+    let outcome = crate::cluster::perform_binary_update(&body, &version, &sha)
+        .await
+        .map_err(binary_update_error)?;
+    info!(event="cluster.binary_updated", node_id=%cfg.cluster.node_id, version=%outcome.version, status=%outcome.status, backup=?outcome.backup_path, restart_scheduled=outcome.restart_scheduled, "binary updated via master push");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "status": outcome.status,
+        "version": outcome.version,
+        "sha256": outcome.sha256,
+        "backup_path": outcome.backup_path,
+        "restart_scheduled": outcome.restart_scheduled,
+        "node_id": cfg.cluster.node_id,
+    })))
+}
+
+/// Node-side: roll back to the newest `<exe>.bak-<version>` backup.
+async fn cluster_rollback_binary(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    binary_update_gate(&headers, &cfg)?;
+    let outcome = crate::cluster::perform_binary_rollback()
+        .await
+        .map_err(binary_update_error)?;
+    info!(event="cluster.binary_rolled_back", node_id=%cfg.cluster.node_id, version=%outcome.version, status=%outcome.status, "binary rolled back via master push");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "status": outcome.status,
+        "version": outcome.version,
+        "sha256": outcome.sha256,
+        "backup_path": outcome.backup_path,
+        "restart_scheduled": outcome.restart_scheduled,
+        "node_id": cfg.cluster.node_id,
+    })))
+}
+
+async fn cluster_find_node(registry: &Arc<ServiceRegistry>, id: &str) -> Option<crate::cluster::NodeRecord> {
+    registry.cluster.list_nodes().await.into_iter().find(|n| n.id == id)
+}
+
+/// Drain the node and wait until its reported inflight reaches 0.
+/// On timeout the node is left drained and a Conflict is returned.
+async fn cluster_drain_wait_idle(
+    registry: &Arc<ServiceRegistry>,
+    id: &str,
+    timeout_secs: u64,
+) -> Result<crate::cluster::NodeRecord, AppError> {
+    let rec = cluster_find_node(registry, id).await
+        .ok_or_else(|| AppError::NotFound(format!("unknown node {id}")))?;
+    registry.cluster.set_drained(id, true).await;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut cur = rec;
+    loop {
+        if cur.inflight == 0 {
+            return Ok(cur);
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError::Conflict(format!(
+                "node {id} did not drain (inflight={}) within {timeout_secs}s; left drained",
+                cur.inflight
+            )));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        cur = cluster_find_node(registry, id).await
+            .ok_or_else(|| AppError::NotFound(format!("unknown node {id}")))?;
+    }
+}
+
+async fn cluster_wait_node_version(
+    registry: &Arc<ServiceRegistry>,
+    id: &str,
+    accept: impl Fn(Option<&str>) -> bool,
+    timeout_secs: u64,
+) -> Option<crate::cluster::NodeRecord> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if let Some(n) = cluster_find_node(registry, id).await {
+            if n.healthy && accept(n.version.as_deref()) {
+                return Some(n);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn cluster_master_gate(
+    headers: &HeaderMap,
+    cfg: &crate::config::Config,
+    id: &str,
+) -> Result<(), AppError> {
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError("cluster binary update accepted only on master".to_string()));
+    }
+    if !cluster_auth_ok(headers, cfg) {
+        return Err(AppError::Unauthorized);
+    }
+    if id == cfg.cluster.node_id || id == cfg.cluster.master.self_node_id {
+        return Err(AppError::BadRequest(
+            "self-update via cluster is not supported; update the master binary directly and restart its service".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Master-side orchestration: drain -> wait idle -> push binary to the node
+/// -> wait for rejoin with the expected version -> undrain.
+async fn cluster_master_update_binary(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    cluster_master_gate(&headers, &cfg, &id)?;
+    let version = cluster_header_str(&headers, "x-update-version").unwrap_or("").to_string();
+    if version.is_empty() {
+        return Err(AppError::BadRequest("missing x-update-version header".to_string()));
+    }
+    if body.is_empty() {
+        return Err(AppError::BadRequest("empty binary body".to_string()));
+    }
+    let sha = crate::cluster::sha256_hex(&body);
+    if let Some(caller_sha) = cluster_header_str(&headers, "x-update-sha256") {
+        if !caller_sha.is_empty() && !sha.eq_ignore_ascii_case(caller_sha) {
+            return Err(AppError::BadRequest(format!("sha256 mismatch: header {caller_sha}, body {sha}")));
+        }
+    }
+    let before = cluster_drain_wait_idle(&registry, &id, 120).await?;
+    if cfg.cluster.tailscale_only
+        && !(crate::cluster::is_tailscale_url(&before.url) || crate::cluster::is_loopback_url(&before.url))
+    {
+        registry.cluster.set_drained(&id, false).await;
+        return Err(AppError::Forbidden("tailscale_only: node url must be tailscale/loopback".to_string()));
+    }
+    let previous_version = before.version.clone();
+    let token = crate::cluster::cluster_bearer_token(&cfg);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| AppError::ProviderError(format!("cluster update client error: {e}")))?;
+    let mut rb = client
+        .post(format!("{}/internal/cluster/update-binary", before.url.trim_end_matches('/')))
+        .header("x-update-version", &version)
+        .header("x-update-sha256", &sha)
+        .body(reqwest::Body::from(body.clone()));
+    if let Some(t) = &token {
+        rb = rb.bearer_auth(t);
+    }
+    let push_result = rb.send().await;
+    match push_result {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            registry.cluster.set_drained(&id, false).await;
+            return Err(AppError::ProviderError(format!(
+                "node {id} rejected binary update: HTTP {st} {}",
+                txt.chars().take(300).collect::<String>()
+            )));
+        }
+        Err(e) => {
+            registry.cluster.set_drained(&id, false).await;
+            return Err(AppError::ProviderError(format!("push binary to node {id} failed: {e}; node undrained")));
+        }
+    }
+    info!(event="cluster.node.binary_pushed", node_id=%id, version=%version, "binary pushed, waiting for node to rejoin with new version");
+    match cluster_wait_node_version(&registry, &id, |v| v == Some(version.as_str()), 90).await {
+        Some(rec) => {
+            registry.cluster.set_drained(&id, false).await;
+            info!(event="cluster.node.binary_updated", node_id=%id, version=%version, "node rejoined with new version; undrained");
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": "updated",
+                "node_id": id,
+                "version": rec.version,
+                "previous_version": previous_version,
+            })))
+        }
+        None => Err(AppError::Conflict(format!(
+            "binary pushed to {id} but node did not rejoin with version {version} within 90s; node left drained — check the node service/logs (rollback: POST /internal/cluster/nodes/{id}/rollback-binary)"
+        ))),
+    }
+}
+
+/// Master-side rollback orchestration: drain -> wait idle -> node rollback
+/// -> wait for rejoin with a different version -> undrain.
+async fn cluster_master_rollback_binary(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    cluster_master_gate(&headers, &cfg, &id)?;
+    let before = cluster_drain_wait_idle(&registry, &id, 120).await?;
+    let previous_version = before.version.clone();
+    let token = crate::cluster::cluster_bearer_token(&cfg);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| AppError::ProviderError(format!("cluster rollback client error: {e}")))?;
+    let mut rb = client.post(format!("{}/internal/cluster/rollback-binary", before.url.trim_end_matches('/')));
+    if let Some(t) = &token {
+        rb = rb.bearer_auth(t);
+    }
+    match rb.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            registry.cluster.set_drained(&id, false).await;
+            return Err(AppError::ProviderError(format!(
+                "node {id} rejected rollback: HTTP {st} {}",
+                txt.chars().take(300).collect::<String>()
+            )));
+        }
+        Err(e) => {
+            registry.cluster.set_drained(&id, false).await;
+            return Err(AppError::ProviderError(format!("rollback call to node {id} failed: {e}; node undrained")));
+        }
+    }
+    let prev_ref = previous_version.clone();
+    match cluster_wait_node_version(&registry, &id, |v| v != prev_ref.as_deref(), 90).await {
+        Some(rec) => {
+            registry.cluster.set_drained(&id, false).await;
+            info!(event="cluster.node.binary_rolled_back", node_id=%id, version=?rec.version, "node rejoined after rollback; undrained");
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "status": "rolled_back",
+                "node_id": id,
+                "version": rec.version,
+                "previous_version": previous_version,
+            })))
+        }
+        None => Err(AppError::Conflict(format!(
+            "rollback pushed to {id} but node did not rejoin with a different version within 90s; node left drained — check the node service/logs"
+        ))),
+    }
 }
 
 

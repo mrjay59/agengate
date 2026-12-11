@@ -886,6 +886,14 @@ pub struct ClusterConfig {
     /// Max concurrent active requests/sessions this node will execute locally.
     #[serde(default = "default_node_max_active_sessions")]
     pub max_active_sessions: u32,
+    /// Allow master-pushed binary updates on this node
+    /// (`POST /internal/cluster/update-binary`, orchestrated by
+    /// `POST /internal/cluster/nodes/:id/update-binary` on the master).
+    /// `None` (default): allowed only when a cluster token
+    /// (`join_token` / `node_auth_token`) is configured. `Some(false)` always
+    /// denies. `Some(true)` explicitly opts in.
+    #[serde(default)]
+    pub allow_binary_update: Option<bool>,
     #[serde(default)]
     pub master: MasterConfig,
 }
@@ -907,6 +915,7 @@ impl Default for ClusterConfig {
             node_auth_token: None,
             tailscale_only: false,
             max_active_sessions: default_node_max_active_sessions(),
+            allow_binary_update: None,
             master: MasterConfig::default(),
         }
     }
@@ -1149,6 +1158,7 @@ mode = "standalone"   # standalone | master | node
 # max_active_sessions = 3   # default 3 concurrent sessions per node
 # join_token = ""           # optional; same value on master + all nodes
 # node_auth_token = ""      # optional; same value on master + all nodes
+# allow_binary_update = true  # master-push binary updates; default: only when a cluster token is set
 #
 # Master example (adapt in master mode):
 # [cluster.master]

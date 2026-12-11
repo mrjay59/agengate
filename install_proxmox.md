@@ -124,6 +124,8 @@ Selesai bila **semua** berikut benar:
 
 Upgrade: unduh ZIP rilis terbaru ke folder bersih (Langkah 1), `install` menimpa `/usr/local/bin/agentgate`, lalu `systemctl restart agentgate` dan ulangi verifikasi Langkah 4.
 
+Bila node sudah punya `join_token`/`node_auth_token` yang sama dengan master (atau `allow_binary_update = true` di `[cluster]`), upgrade berikutnya bisa didorong dari master tanpa SSH sama sekali — lihat bagian "Update binary via master" di `docs/agentgate-cluster.md`.
+
 Uninstall:
 
 ```bash

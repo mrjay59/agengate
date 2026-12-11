@@ -171,6 +171,9 @@ $log = "$logDir\agentgate-local.log"
 $err = "$logDir\agentgate-local.err.log"
 Get-Process -Name agentgate -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
+# Master-push update (Windows): swap a binary staged by /internal/cluster/update-binary, if any.
+$stagedNew = "$exe.new"
+if (Test-Path $stagedNew) { Move-Item -Force $stagedNew $exe }
 Start-Process -FilePath $exe -ArgumentList "--config `"$config`" serve --host 0.0.0.0 --port 8780" -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $err
 ```
 
@@ -290,6 +293,8 @@ curl -s http://127.0.0.1:8780/health            # {"status":"ok"}
 journalctl -u agentgate -n 100 --no-pager       # look for startup + cluster join lines
 curl -s http://100.80.212.87:8780/internal/cluster/nodes   # new node_id present, healthy=true, version 0.3.46
 ```
+
+> **Subsequent updates without SSH:** once this node has `join_token`/`node_auth_token` configured (or `allow_binary_update = true` in `[cluster]`), the next release binary can be pushed from the master — see "Update binary via master (tanpa SSH)" in `docs/agentgate-cluster.md`.
 
 On the master, each join logs an event you can grep for: `journalctl -u agentgate | grep cluster.join`.
 

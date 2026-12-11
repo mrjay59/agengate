@@ -105,6 +105,7 @@ mode = "standalone"
 # max_active_sessions = 3
 # join_token = ""
 # node_auth_token = ""
+# allow_binary_update = true  # master-push binary updates; default: only when a cluster token is set
 # [cluster.master]  (master mode; proven router-only master uses can_execute = false)
 # can_execute = false
 # self_node_id = "my-master"

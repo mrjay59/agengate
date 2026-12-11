@@ -375,7 +375,242 @@ mod tests {
         let second = reg.select_node(Some("sess1")).await.unwrap();
         assert_eq!(first.id, second.id);
     }
+
+    #[test]
+    fn sha256_hex_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn binary_updates_allowed_matrix() {
+        let mut cfg = crate::config::Config::default();
+        assert!(!binary_updates_allowed(&cfg), "no token + no opt-in must deny");
+        cfg.cluster.join_token = Some("tok".into());
+        assert!(binary_updates_allowed(&cfg), "token present allows by default");
+        cfg.cluster.allow_binary_update = Some(false);
+        assert!(!binary_updates_allowed(&cfg), "explicit deny wins over token");
+        cfg.cluster.join_token = None;
+        cfg.cluster.allow_binary_update = Some(true);
+        assert!(binary_updates_allowed(&cfg), "explicit opt-in wins over missing token");
+        cfg.cluster.allow_binary_update = None;
+        cfg.cluster.node_auth_token = Some("tok2".into());
+        assert!(binary_updates_allowed(&cfg), "node_auth_token also counts");
+    }
 }
+// ---------- Master-push binary update ----------
+//
+// Flow: operator uploads the new binary to the MASTER endpoint
+// (POST /internal/cluster/nodes/:id/update-binary); the master drains the
+// node, waits for inflight==0, pushes the bytes to the node's
+// POST /internal/cluster/update-binary, then verifies via the registry
+// heartbeat that the node rejoined with the expected version before
+// undraining it. Rollback mirrors this via the node's newest
+// `<exe>.bak-<version>` backup.
+
+/// Effective bearer token for cluster-internal calls (node_auth preferred).
+pub fn cluster_bearer_token(cfg: &crate::config::Config) -> Option<String> {
+    let pick = |o: &Option<String>| o.clone().filter(|s| !s.trim().is_empty());
+    pick(&cfg.cluster.node_auth_token).or_else(|| pick(&cfg.cluster.join_token))
+}
+
+/// Whether this node accepts master-pushed binary updates. Explicit config
+/// wins; by default updates require a configured cluster token so a
+/// token-less (open) cluster can never be pushed binaries.
+pub fn binary_updates_allowed(cfg: &crate::config::Config) -> bool {
+    match cfg.cluster.allow_binary_update {
+        Some(v) => v,
+        None => cluster_bearer_token(cfg).is_some(),
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Binary path that updates replace. `AGENTGATE_BINARY_PATH` overrides the
+/// running executable location (used by tests; also enables test mode where
+/// the scheduled restart-exit is skipped).
+pub fn binary_target_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("AGENTGATE_BINARY_PATH") {
+        if !p.trim().is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("agentgate"))
+}
+
+pub fn binary_update_test_mode() -> bool {
+    std::env::var("AGENTGATE_BINARY_PATH").map(|v| !v.trim().is_empty()).unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct BinaryUpdateOutcome {
+    /// "replaced" (unix, or windows when rename succeeded) | "staged"
+    /// (windows: placed at `<exe>.new`, swapped by the launcher on next start)
+    pub status: String,
+    pub version: String,
+    pub sha256: String,
+    pub backup_path: Option<String>,
+    pub restart_scheduled: bool,
+}
+
+async fn verify_binary_version(path: &std::path::Path, expected_version: &str) -> Result<(), String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(path).arg("--version").output(),
+    )
+    .await
+    .map_err(|_| "version check timed out".to_string())?
+    .map_err(|e| format!("run staged binary: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() && text.contains(expected_version) {
+        Ok(())
+    } else {
+        Err(format!(
+            "exit={} output={}",
+            out.status,
+            text.lines().next().unwrap_or("").trim()
+        ))
+    }
+}
+
+/// Schedule exit(75) so the service supervisor (systemd `Restart=on-failure`,
+/// NSSM) relaunches the node with the new binary. Skipped in test mode.
+fn schedule_restart_exit() -> bool {
+    if binary_update_test_mode() {
+        return false;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::process::exit(75);
+    });
+    true
+}
+
+async fn stage_and_swap(bytes: &[u8], version: &str) -> Result<BinaryUpdateOutcome, String> {
+    let exe = binary_target_path();
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let staged_name = if cfg!(windows) {
+        format!("agentgate.update-{}.exe", std::process::id())
+    } else {
+        format!(".agentgate.update-{}", std::process::id())
+    };
+    let staged = dir.join(&staged_name);
+    tokio::fs::write(&staged, bytes)
+        .await
+        .map_err(|e| format!("write staged binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).await;
+    }
+    if let Err(e) = verify_binary_version(&staged, version).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(format!("staged binary version check failed (expected {version}): {e}"));
+    }
+    // Backup the currently-running binary before touching it.
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("agentgate").to_string();
+    let backup = dir.join(format!("{stem}.bak-{}", env!("CARGO_PKG_VERSION")));
+    let mut backup_path = None;
+    if exe.exists() {
+        tokio::fs::copy(&exe, &backup)
+            .await
+            .map_err(|e| format!("backup current binary: {e}"))?;
+        backup_path = Some(backup.display().to_string());
+    }
+    let status = match tokio::fs::rename(&staged, &exe).await {
+        Ok(()) => "replaced".to_string(),
+        Err(_) => {
+            // Windows: a running .exe cannot be overwritten. Stage as
+            // `<exe>.new`; the launcher/service wrapper swaps it on next start.
+            let staged_final = std::path::PathBuf::from(format!("{}.new", exe.display()));
+            tokio::fs::rename(&staged, &staged_final)
+                .await
+                .map_err(|e| format!("stage binary as .new: {e}"))?;
+            "staged".to_string()
+        }
+    };
+    let restart_scheduled = schedule_restart_exit();
+    Ok(BinaryUpdateOutcome {
+        status,
+        version: version.to_string(),
+        sha256: sha256_hex(bytes),
+        backup_path,
+        restart_scheduled,
+    })
+}
+
+/// Node-side update: verify caller-supplied sha256, stage, version-check,
+/// backup, swap (or stage `.new` on Windows), schedule supervisor restart.
+pub async fn perform_binary_update(
+    bytes: &[u8],
+    expected_version: &str,
+    expected_sha256: &str,
+) -> Result<BinaryUpdateOutcome, String> {
+    if bytes.is_empty() {
+        return Err("empty binary body".to_string());
+    }
+    if expected_version.trim().is_empty() {
+        return Err("missing expected version".to_string());
+    }
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+        return Err(format!("sha256 mismatch: expected {expected_sha256}, got {actual}"));
+    }
+    stage_and_swap(bytes, expected_version).await
+}
+
+/// Node-side rollback: swap in the newest `<exe>.bak-<version>` backup
+/// (version-verified the same way as an update).
+pub async fn perform_binary_rollback() -> Result<BinaryUpdateOutcome, String> {
+    let exe = binary_target_path();
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("agentgate").to_string();
+    let prefix = format!("{stem}.bak-");
+    let mut rd = tokio::fs::read_dir(&dir)
+        .await
+        .map_err(|e| format!("read binary dir: {e}"))?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf, String)> = None;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(ver) = name.strip_prefix(&prefix) {
+            if let Ok(meta) = entry.metadata().await {
+                if meta.is_file() {
+                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    let cand = (mtime, entry.path(), ver.to_string());
+                    if best.as_ref().map(|b| cand.0 > b.0).unwrap_or(true) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    let (_mtime, backup_file, backup_version) =
+        best.ok_or_else(|| "no backup binary found next to the executable".to_string())?;
+    let bytes = tokio::fs::read(&backup_file)
+        .await
+        .map_err(|e| format!("read backup binary: {e}"))?;
+    stage_and_swap(&bytes, &backup_version).await
+}
+
 pub async fn node_join_loop(cfg: crate::config::Config, registry: Arc<ClusterRegistry>) {
     let master = match cfg.cluster.master_url.clone() { Some(v) if !v.trim().is_empty() => v, _ => {
         tracing::warn!("cluster mode=node but cluster.master_url is empty; join loop disabled");

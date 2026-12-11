@@ -22,6 +22,22 @@
   failing CI `cargo check`; aligned its system-message assertion with the
   deliberate system-forwarding pin.
 
+### Cluster: master-push binary update (tanpa SSH)
+- New node endpoints `POST /internal/cluster/update-binary` and
+  `POST /internal/cluster/rollback-binary`: sha256-verified staged
+  replacement (pre-swap `--version` check, `<exe>.bak-<version>` backup,
+  atomic rename on Linux, `<exe>.new` staging on Windows), then exit(75)
+  so the supervisor (systemd `Restart=on-failure` / NSSM) relaunches the
+  new binary.
+- New master endpoints `POST /internal/cluster/nodes/:id/update-binary`
+  and `.../rollback-binary`: drain → wait inflight 0 → push → wait for
+  rejoin with the expected version (registry heartbeat) → undrain.
+  Failures leave the node drained with a Conflict explaining recovery.
+- Gated by cluster token by default (`cluster.allow_binary_update`
+  explicit opt-out/in); master self-update via cluster is rejected.
+  Operator flow is a single curl upload of the release binary to the
+  master — no per-node SSH needed for subsequent updates.
+
 ## 0.3.46 — 2026-12-11
 
 ### Linux binary: static musl (no glibc requirement)

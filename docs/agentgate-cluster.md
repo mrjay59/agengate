@@ -57,6 +57,10 @@ Untuk local node, ganti `node_id` dan `node_url` sesuai IP/host lokal (tailnet).
 - `GET /internal/cluster/status` — status cluster ringkas.
 - `POST /internal/cluster/nodes/:id/drain` — tandai node drained (tidak dipilih scheduler).
 - `POST /internal/cluster/nodes/:id/enable` — aktifkan kembali node.
+- `POST /internal/cluster/update-binary` — (node) terima push binary dari master.
+- `POST /internal/cluster/rollback-binary` — (node) rollback ke backup terakhir.
+- `POST /internal/cluster/nodes/:id/update-binary` — (master) orkestrasi update satu node.
+- `POST /internal/cluster/nodes/:id/rollback-binary` — (master) orkestrasi rollback satu node.
 
 Auth (MVP): jika `join_token` / `node_auth_token` dikonfigurasi, endpoint cluster memakai `Authorization: Bearer <token>`.
 
@@ -109,6 +113,44 @@ Auth (MVP): jika `join_token` / `node_auth_token` dikonfigurasi, endpoint cluste
   Cooldown quota saat ini 600 detik; deprecated/no-route tetap
   didisable lebih lama. Re-enable manual:
   `agentgate --config <cfg> modelfree enable`.
+
+## Update binary via master (tanpa SSH)
+
+Master dapat mendorong binary AgentGate baru ke node tanpa SSH per node. Operator mengunggah binary yang benar untuk platform node ke master; master mengorkestrasi drain → push → verifikasi → undrain.
+
+Alur per node:
+
+1. Master men-drain node (scheduler berhenti memilihnya) dan menunggu inflight dilaporkan 0 (timeout 120 dtk; bila timeout node tetap drained dan endpoint balas 409).
+2. Master meneruskan byte binary + header `x-update-version` + `x-update-sha256` ke `POST /internal/cluster/update-binary` node.
+3. Node memverifikasi sha256, menulis ke file staging, menjalankan `<staging> --version` (harus mengandung versi yang diharapkan), mem-backup binary berjalan ke `<exe>.bak-<versi-lama>`, lalu swap: rename atomik di Linux; di Windows binary yang sedang jalan tidak bisa ditimpa sehingga ditaruh sebagai `<exe>.new` untuk di-swap launcher saat start berikutnya.
+4. Node keluar dengan kode 75 agar supervisor me-restart (systemd `Restart=on-failure` / NSSM). Node Windows berbasis Scheduled Task sekali-jalan tetap mati sampai launcher dijalankan lagi (launcher di `INSTALL.md` sudah menangani swap `.new`).
+5. Master menunggu node rejoin dengan versi target (dari heartbeat registry, timeout 90 dtk) lalu undrain. Gagal verifikasi → node tetap drained (409) agar tidak menerima traffic dalam keadaan tidak jelas; rollback tersedia.
+
+Contoh (dari mesin operator mana pun yang bisa menjangkau master):
+
+```bash
+sha256sum agentgate-linux-x86_64
+curl -X POST http://<master>:8780/internal/cluster/nodes/<node_id>/update-binary \
+  -H "Authorization: Bearer <token-cluster>" \
+  -H "x-update-version: 0.3.47" \
+  -H "x-update-sha256: <sha256-file>" \
+  --data-binary @agentgate-linux-x86_64
+
+# Rollback ke backup terakhir di node:
+curl -X POST http://<master>:8780/internal/cluster/nodes/<node_id>/rollback-binary \
+  -H "Authorization: Bearer <token-cluster>"
+```
+
+Keamanan:
+
+- Endpoint node hanya menerima bila `cluster.allow_binary_update` tidak `false` **dan** token Bearer cocok bila token terkonfigurasi; secara default update hanya diizinkan bila `join_token`/`node_auth_token` terpasang (`allow_binary_update = true` = opt-in eksplisit). Tanpa keduanya → 403.
+- Push binary pada dasarnya setara akses root di node; pertahankan token tetap rahasia dan tailnet-only (`tailscale_only`) bila memungkinkan.
+- Self-update master lewat endpoint cluster sengaja ditolak (400) — update binary master secara langsung lalu restart servicenya.
+
+Limitasi:
+
+- Binary yang lolos `--version` tapi crash saat boot tidak bisa di-rollback dari jauh (tidak ada proses yang mendengarkan); master melaporkan 409 dan node tetap drained sampai diperbaiki manual. Pemeriksaan `--version` pra-swap menangkap binary rusak/arsitektur salah lebih awal.
+- Upload dilakukan per binary/platform: operator mengunggah file yang cocok untuk node tujuan.
 
 ## Catatan limitasi MVP
 
