@@ -125,14 +125,18 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_x86_64_unknown_linux_musl: musl-gcc
+          # musl-gcc does not default to static CRT; force it so the binary
+          # carries no libc version requirement at all (old-glibc hosts).
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --target x86_64-unknown-linux-musl
 
       - name: Verify static binary + smoke run
         run: |
           BIN=target/x86_64-unknown-linux-musl/release/agentgate
           file "$BIN"
-          file "$BIN" | grep -qE 'statically linked|static-pie linked' || { echo "::error::binary not fully static"; exit 1; }
-          if ldd "$BIN" 2>&1 | grep -q '=>'; then echo "::error::binary still dynamic:"; ldd "$BIN"; exit 1; fi
+          ldd "$BIN" || true
+          file "$BIN" | grep -qE 'statically linked|static-pie linked' || { echo "::error::binary not fully static (file/ldd output above)"; exit 1; }
+          if ldd "$BIN" 2>&1 | grep -q '=>'; then echo "::error::binary still dynamic (file/ldd output above)"; exit 1; fi
           "$BIN" --version
 
       - name: Upload release artifact
