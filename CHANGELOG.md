@@ -1,5 +1,19 @@
 # Changelog — AgentGate
 
+## 0.3.52 — 2026-12-11
+
+### Context-exceeded recovery (resumed CLI sessions)
+- Upstream `context_exceeded` errors (a resumed opencode CLI session that
+  accumulated past the model limit, or a native request carrying the
+  client's full history) are now recovered automatically instead of
+  surfacing as a terminal warning: native path shrinks the history
+  (system + first user instruction + last 16) and retries once; bridge
+  paths clear the CLI session chain and retry once on a fresh session
+  with the bounded full replay. Streaming retries only when no
+  meaningful output was emitted yet.
+- Forced-fresh CLI sessions on retry go through the existing
+  closed-channel kill path, so no orphan CLI processes are left behind.
+
 ## 0.3.51 — 2026-12-11
 
 ### Fix: streaming cluster requests blocked by quota no-spawn guard

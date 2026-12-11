@@ -160,6 +160,47 @@ fn quota_failover_allowed(req: &crate::types::ChatCompletionRequest) -> bool {
     !req.agentgate_from_cluster || req.agentgate_allow_local_failover
 }
 
+/// Whether an upstream error is a context-length rejection. Such errors
+/// come from a resumed CLI session that accumulated past the model's
+/// context limit (or a native request carrying the client's full history);
+/// retrying once on a fresh session / shrunk history recovers, whereas
+/// surfacing it terminates the turn with a "/clear" instruction the
+/// gateway client cannot act on.
+fn is_context_exceeded_error(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("context") && (l.contains("exceed") || l.contains("maximum") || l.contains("too long"))
+}
+
+/// Keep system messages, the first user instruction, and the last 16
+/// messages - used for the single context-exceeded retry on the native
+/// path, which otherwise forwards the client's full history upstream.
+fn shrink_messages_for_context_retry(
+    msgs: &[crate::types::ChatMessage],
+) -> Vec<crate::types::ChatMessage> {
+    use crate::types::MessageRole;
+    if msgs.len() <= 18 {
+        return msgs.to_vec();
+    }
+    let mut idxs: Vec<usize> = Vec::new();
+    for (i, m) in msgs.iter().enumerate() {
+        if matches!(m.role, MessageRole::System) {
+            idxs.push(i);
+        }
+    }
+    if let Some(fu) = msgs.iter().position(|m| matches!(m.role, MessageRole::User)) {
+        if !idxs.contains(&fu) {
+            idxs.push(fu);
+        }
+    }
+    for i in (msgs.len() - 16)..msgs.len() {
+        if !idxs.contains(&i) {
+            idxs.push(i);
+        }
+    }
+    idxs.sort_unstable();
+    idxs.iter().map(|&i| msgs[i].clone()).collect()
+}
+
 fn record_quota_error_if_needed(e: &str, provider: &str, model: &str) {
     if is_quota_error(e) {
         crate::metrics::init_metrics().record_quota_error(provider, model);
@@ -1819,6 +1860,7 @@ impl ServiceRegistry {
         // FIX-INVALID-RETRY (native): bounded same-model retries for upstream
         // invalid stream events (malformed delta.content from 9router).
         let mut invalid_retries: u32 = 0;
+        let mut context_retries: u32 = 0;
         // FIX-QUOTA-NO-SPAWN: reroute quota-disabled/free opencode models first;
         // fail fast only when final target is quota-disabled or pool is exhausted.
         if provider_id == "opencode" {
@@ -1868,6 +1910,25 @@ impl ServiceRegistry {
                     if let Some(sid) = request.session_id.clone() {
                         crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
+                    continue;
+                }
+                Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
+                    if is_context_exceeded_error(e) && context_retries < 1 =>
+                {
+                    context_retries += 1;
+                    let before = request.messages.len();
+                    request.messages = shrink_messages_for_context_retry(&request.messages);
+                    request.agentgate_force_fresh_cli_session = true;
+                    if let Some(sid) = request.session_id.clone() {
+                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                    }
+                    tracing::warn!(
+                        event = "context.retry_shrunk",
+                        model = %model,
+                        messages_before = before,
+                        messages_after = request.messages.len(),
+                        "upstream context exceeded; retrying once with shrunk history and fresh CLI session"
+                    );
                     continue;
                 }
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
@@ -2346,6 +2407,7 @@ impl ServiceRegistry {
         let mut quota_attempt: u32 = 0;
         let mut quota_failover_attempts: u32 = 0;
         const MAX_QUOTA_FAILOVERS: u32 = 1;
+        let mut context_retries: u32 = 0;
         let mut effective_timeout = effective_timeout;
         let mut response: Result<crate::provider::ProviderResponse, anyhow::Error>;
         loop {
@@ -2435,6 +2497,32 @@ impl ServiceRegistry {
                         "quota/free-limit on opencode bridge model; failing over directly to 9router/free-forever (single attempt)"
                     );
                     crate::metrics::init_metrics().record_quota_error(provider_id, &from_model);
+                    continue;
+                }
+            }
+            // Context-exceeded on a resumed CLI session (accumulated past the
+            // model limit): clear the CLI chain and retry once fresh; the
+            // full bounded replay then fits by construction.
+            let context_err = match &response {
+                Ok(crate::provider::ProviderResponse::Error(e)) if is_context_exceeded_error(e) => Some(e.clone()),
+                Err(e) if is_context_exceeded_error(&e.to_string()) => Some(e.to_string()),
+                _ => None,
+            };
+            if let Some(ce) = context_err {
+                if context_retries < 1 {
+                    context_retries += 1;
+                    if let Some(sid) = req_for_provider.session_id.clone() {
+                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                    }
+                    req_for_provider.agentgate_force_fresh_cli_session = true;
+                    tracing::warn!(
+                        event = "context.retry_fresh",
+                        provider_id = %provider_id,
+                        model = %model,
+                        attempt = context_retries,
+                        error = %ce.chars().take(200).collect::<String>(),
+                        "upstream context exceeded; retrying once on a fresh CLI session"
+                    );
                     continue;
                 }
             }
@@ -3034,6 +3122,7 @@ impl ServiceRegistry {
                 let had_meaningful_output = Arc::new(AtomicBool::new(false));
                 let mut quota_failover_attempts: u32 = 0;
         const MAX_QUOTA_FAILOVERS: u32 = 1;
+                let mut context_retries: u32 = 0;
                 // FIX-INVALID-BUDGET: invalid-output recovery has its own
                 // budget so a prior quota failover in the same turn cannot
                 // starve it (observed terminal surfacing at 07:30:29Z).
@@ -3169,6 +3258,8 @@ impl ServiceRegistry {
                     let can_failover_invalid = can_failover_quota || provider_id == "opencode";
                     let can_transient_retry = transient_retries < 3
                         && !had_meaningful_output.load(Ordering::Relaxed);
+                    let can_failover_context = context_retries < 1
+                        && !had_meaningful_output.load(Ordering::Relaxed);
                     let forwarder = tokio::spawn(async move {
                         let mut run_for_park = run_for_park_this;
                         let bridge_for_park = bridge_for_park_clone;
@@ -3189,6 +3280,10 @@ impl ServiceRegistry {
                                             if can_failover_quota && is_quota_error(message) {
                                                 suppressed_retry_error = Some(message.clone());
                                                 continue; // don't forward; let caller failover (quota)
+                                            }
+                                            if can_failover_context && is_context_exceeded_error(message) {
+                                                suppressed_retry_error = Some(message.clone());
+                                                continue; // don't forward; let caller retry on a fresh CLI session
                                             }
                                             if can_failover_invalid
                                                 && matches!(
@@ -3292,6 +3387,29 @@ impl ServiceRegistry {
                             );
                             crate::metrics::init_metrics().record_error("bridge_transport_client_gone", "skip");
                             break;
+                        }
+                        // Context-exceeded on a resumed CLI session: clear the
+                        // chain and retry once fresh (bounded full replay).
+                        if is_context_exceeded_error(&err_str) && context_retries < 1 {
+                            context_retries += 1;
+                            if let Some(sid) = req.session_id.clone() {
+                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                            }
+                            req.agentgate_force_fresh_cli_session = true;
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                model = %model,
+                                attempt = context_retries,
+                                error = %err_str.chars().take(200).collect::<String>(),
+                                "upstream context exceeded on stream; retrying once on a fresh CLI session"
+                            );
+                            if let Some(ref mut r) = returned_run {
+                                r.fail("context_retry".to_string());
+                                bridge_for_park.runs().write().await.insert(r.id.clone(), r.clone());
+                            }
+                            run_for_park = returned_run;
+                            had_meaningful_output.store(false, Ordering::Relaxed);
+                            continue;
                         }
                         let quota = is_quota_error(&err_str)
                             && quota_failover_attempts < MAX_QUOTA_FAILOVERS
@@ -3711,6 +3829,27 @@ mod http_router_tests {
         assert!(!quota_failover_allowed(&req), "cluster-proxied first attempt surfaces quota to master");
         req.agentgate_allow_local_failover = true;
         assert!(quota_failover_allowed(&req), "master final attempt may degrade locally");
+    }
+
+    #[test]
+    fn context_exceeded_detection_and_shrink() {
+        assert!(is_context_exceeded_error(
+            "context_exceeded: This conversation has exceeded the maximum context length. Start a new session with /clear"
+        ));
+        assert!(is_context_exceeded_error("maximum context length is 32768 tokens"));
+        assert!(!is_context_exceeded_error("Free usage limit reached"));
+
+        let mut msgs = vec![crate::types::ChatMessage::text("system", "sys")];
+        msgs.push(crate::types::ChatMessage::text("user", "TASK PERTAMA"));
+        for i in 0..40 {
+            msgs.push(crate::types::ChatMessage::text("assistant", &format!("a{i}")));
+            msgs.push(crate::types::ChatMessage::text("user", &format!("u{i}")));
+        }
+        let shrunk = shrink_messages_for_context_retry(&msgs);
+        assert!(shrunk.len() <= 18, "len {}", shrunk.len());
+        assert_eq!(shrunk[0].content.as_deref(), Some("sys"));
+        assert!(shrunk.iter().any(|m| m.content.as_deref() == Some("TASK PERTAMA")));
+        assert!(shrunk.iter().any(|m| m.content.as_deref() == Some("u39")));
     }
 
     #[tokio::test]
