@@ -6,6 +6,8 @@ use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use crate::service::QuotaDisabledModel;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRecord {
     pub id: String,
@@ -29,6 +31,8 @@ pub struct NodeRecord {
     pub inflight: u32,
     #[serde(default)]
     pub drained: bool,
+    #[serde(default)]
+    pub disabled_models: HashMap<String, QuotaDisabledModel>,
 }
 
 fn default_weight() -> u32 { 1 }
@@ -175,6 +179,7 @@ impl ClusterRegistry {
     pub async fn upsert_node(&self, req: JoinRequest) -> NodeRecord {
         let now = now_ms();
         let mut nodes = self.nodes.write().await;
+        let prev_disabled = nodes.get(&req.id).map(|n| n.disabled_models.clone()).unwrap_or_default();
         let rec = NodeRecord {
             id: req.id.clone(),
             url: req.url,
@@ -188,6 +193,7 @@ impl ClusterRegistry {
             healthy: true,
             inflight: nodes.get(&req.id).map(|n| n.inflight).unwrap_or(0),
             drained: nodes.get(&req.id).map(|n| n.drained).unwrap_or(false),
+            disabled_models: prev_disabled,
         };
         nodes.insert(req.id.clone(), rec.clone());
         rec
@@ -239,14 +245,27 @@ impl ClusterRegistry {
     }
 
     pub async fn select_node(&self, session_id: Option<&str>) -> Option<NodeRecord> {
-        self.select_node_excluding(session_id, &[]).await
+        self.select_node_excluding(session_id, &[], None).await
     }
 
-    pub async fn select_node_excluding(&self, session_id: Option<&str>, exclude: &[String]) -> Option<NodeRecord> {
+    pub async fn select_node_excluding(
+        &self,
+        session_id: Option<&str>,
+        exclude: &[String],
+        model: Option<&str>,
+    ) -> Option<NodeRecord> {
         let nodes = self.list_nodes().await;
+        let now = crate::service::ServiceRegistry::now_unix();
         let mut eligible: Vec<NodeRecord> = nodes.into_iter()
             .filter(|n| n.healthy && !n.drained && n.can_execute && n.inflight < n.max_inflight)
             .filter(|n| !exclude.iter().any(|x| x == &n.id))
+            .filter(|n| {
+                if let Some(m) = model {
+                    !n.disabled_models.get(m).map_or(false, |dm| dm.retry_after_unix > now)
+                } else {
+                    true
+                }
+            })
             .collect();
         if eligible.is_empty() { return None; }
 
@@ -286,6 +305,8 @@ impl ClusterRegistry {
     }
 
     /// Record a model-disabled notice. Returns true if it extends/creates the entry.
+    /// Also updates the origin node's `NodeRecord.disabled_models` so the master's
+    /// routing can avoid nodes where the model is known disabled.
     pub async fn record_model_disabled(&self, notice: ModelDisabledNotice) -> bool {
         let key = notice.model.trim().to_lowercase();
         let mut map = self.disabled_models.write().await;
@@ -294,7 +315,23 @@ impl ClusterRegistry {
             None => true,
         };
         if changed {
-            map.insert(key, notice);
+            map.insert(key.clone(), notice.clone());
+            // Also record on the origin node's NodeRecord so master routing skips it.
+            if let Some(origin_id) = notice.origin_node_id {
+                let mut nodes = self.nodes.write().await;
+                if let Some(n) = nodes.get_mut(&origin_id) {
+                    n.disabled_models.insert(key, QuotaDisabledModel {
+                        model: notice.model.clone(),
+                        provider_id: "opencode".to_string(),
+                        disabled_at_unix: now_ms() / 1000,
+                        retry_after_unix: notice.retry_after_unix,
+                        reason: notice.reason.clone(),
+                        last_seen_quota_at: now_ms() / 1000,
+                        recheck_count: 0,
+                        source: notice.reason.clone(),
+                    });
+                }
+            }
         }
         changed
     }
@@ -356,13 +393,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drained_node_is_skipped() {
+    async fn drains_node_is_skipped() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
         reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
         reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
         reg.set_drained("n1", true).await;
         let picked = reg.select_node(None).await.unwrap();
         assert_eq!(picked.id, "n2");
+    }
+
+    #[tokio::test]
+    async fn node_with_disabled_model_is_skipped() {
+        let reg = ClusterRegistry::new("master".into(), "master".into(), false);
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
+
+        let now = crate::service::ServiceRegistry::now_unix();
+        reg.record_model_disabled(ModelDisabledNotice {
+            model: "m1".into(),
+            reason: "quota".into(),
+            retry_after_unix: now + 3600,
+            origin_node_id: Some("n1".into()),
+        }).await;
+
+        let picked = reg.select_node_excluding(None, &[], Some("m1")).await.unwrap();
+        assert_eq!(picked.id, "n2");
+
+        let picked_other = reg.select_node_excluding(None, &[], Some("m2")).await.unwrap();
+        assert_eq!(picked_other.id, "n1"); // n1 has m1 disabled, not m2
     }
 
     #[tokio::test]

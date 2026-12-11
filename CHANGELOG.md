@@ -1,5 +1,12 @@
 # Changelog — AgentGate
 
+## 0.3.53 — 2026-12-11
+
+### Cluster routing: master-managed model rotation and failover
+- The master now intelligently routes requests to nodes where the requested model is active and not quota-disabled. This prevents the master from attempting to use a model on a node that is known to have it disabled due to quota exhaustion.
+- If all nodes with the original model are found to be quota-disabled, the master will attempt to failover the request to `opencode/9router/free-forever` on any healthy node, ensuring a fallback is available.
+- This enhances the cluster's resilience against `provider_error: Free usage limit reached` by leveraging the `ModelDisabledNotice` mechanism to inform master routing decisions.
+
 ## 0.3.52 — 2026-12-11
 
 ### Context-exceeded recovery (resumed CLI sessions)

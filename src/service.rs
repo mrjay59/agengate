@@ -518,7 +518,7 @@ impl ServiceRegistry {
         let _ = state.save();
     }
 
-    fn now_unix() -> u64 {
+    pub fn now_unix() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

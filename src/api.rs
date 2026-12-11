@@ -393,8 +393,9 @@ async fn chat_completions(
         }
         let mut exclude: Vec<String> = Vec::new();
         let mut first_tried: Option<crate::cluster::NodeRecord> = None;
+        let mut final_res: Option<Result<axum::response::Response, AppError>> = None;
         for _attempt in 0..3 {
-            let Some(target) = registry.cluster.select_node_excluding(request.session_id.as_deref(), &exclude).await else { break; };
+            let Some(target) = registry.cluster.select_node_excluding(request.session_id.as_deref(), &exclude, Some(&request.model)).await else { break; };
             let self_id = cfg.cluster.master.self_node_id.clone();
             let is_self = target.id == self_id || crate::cluster::is_loopback_url(&target.url);
             if is_self { break; }
@@ -410,16 +411,53 @@ async fn chat_completions(
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
                     tracing::warn!(event="cluster.proxy.failover", node_id=%target.id, status=%resp.status().as_u16(), "node busy/error; retrying on another node");
                     exclude.push(target.id.clone());
+                    final_res = Some(res);
                     continue;
                 }
                 Err(e) => {
                     tracing::warn!(event="cluster.proxy.error", node_id=%target.id, error=%e.to_string(), "retrying on another node");
                     exclude.push(target.id.clone());
+                    final_res = Some(res);
                     continue;
                 }
                 Ok(_) => return res,
             }
         }
+
+        // If the original model failed on all nodes, try free-forever once.
+        let mut req = request.clone();
+        req.model = "opencode/9router/free-forever".to_string();
+        let original_model = request.model.clone();
+        let mut exclude_free: Vec<String> = Vec::new();
+        for _attempt in 0..3 {
+            let Some(target) = registry.cluster.select_node_excluding(req.session_id.as_deref(), &exclude_free, Some(&req.model)).await else { break; };
+            let self_id = cfg.cluster.master.self_node_id.clone();
+            let is_self = target.id == self_id || crate::cluster::is_loopback_url(&target.url);
+            if is_self { break; }
+            if cfg.cluster.tailscale_only && !(crate::cluster::is_tailscale_url(&target.url) || crate::cluster::is_loopback_url(&target.url)) {
+                exclude_free.push(target.id.clone());
+                continue;
+            }
+            registry.cluster.mark_inflight(&target.id, 1).await;
+            let res = proxy_chat_to_node(&registry, &headers, &req, &target, false).await;
+            registry.cluster.mark_inflight(&target.id, -1).await;
+            match &res {
+                Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
+                    tracing::warn!(event="cluster.proxy.failover", node_id=%target.id, status=%resp.status().as_u16(), original_model=%original_model, failover_model=%req.model, "free-forever node busy/error; retrying on another node");
+                    exclude_free.push(target.id.clone());
+                    final_res = Some(res);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(event="cluster.proxy.error", node_id=%target.id, error=%e.to_string(), original_model=%original_model, failover_model=%req.model, "free-forever retrying on another node");
+                    exclude_free.push(target.id.clone());
+                    final_res = Some(res);
+                    continue;
+                }
+                Ok(_) => return res,
+            }
+        }
+
         // If we got here, no worker node handled the request.
         if !cfg.cluster.master.can_execute {
             // All eligible nodes surfaced errors (e.g. quota on the requested
@@ -441,6 +479,8 @@ async fn chat_completions(
                 "Semua node cluster sedang sibuk/tidak tersedia (master can_execute=false). Coba lagi nanti.".to_string(),
             ));
         }
+        if let Some(res) = final_res { return res; }
+        return Err(AppError::ProviderError("all cluster nodes failed".to_string()));
     }
 
     // Node/local execution admission limit (cluster max active sessions).
