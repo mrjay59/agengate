@@ -1,6 +1,6 @@
 # AgentGate Installation Guide
 
-Install and deployment guide for **AgentGate v0.3.50** on Windows, Linux, macOS, Docker, and VPS — including joining an existing device to a master/node cluster as an execution node.
+Install and deployment guide for **AgentGate v0.3.51** on Windows, Linux, macOS, Docker, and VPS — including joining an existing device to a master/node cluster as an execution node.
 
 AgentGate is an OpenAI-compatible gateway (`/v1/chat/completions`, `/v1/models`, `/health`). A standalone instance listens on `127.0.0.1:8787` by default; the proven cluster deployment overrides the bind to `0.0.0.0:8780` (tailnet) via CLI flags.
 
@@ -8,9 +8,9 @@ AgentGate is an OpenAI-compatible gateway (`/v1/chat/completions`, `/v1/models`,
 > `agentgate --config <path> serve --host 0.0.0.0 --port 8780`
 > Host/port flags on `serve` override `[server] host/port` from the config file. On a fresh install pick **one** source of truth (config values **or** flags) — do not be surprised by `8780` vs `8787` mismatches.
 
-## Release assets (v0.3.50)
+## Release assets (v0.3.51)
 
-Download from [GitHub Releases](https://github.com/mrjay59/agengate/releases/tag/v0.3.50). Each ZIP contains the binary at its root (`agentgate.exe` on Windows, `agentgate` elsewhere). Verify the download against `SHA256SUMS.txt` in the same release.
+Download from [GitHub Releases](https://github.com/mrjay59/agengate/releases/tag/v0.3.51). Each ZIP contains the binary at its root (`agentgate.exe` on Windows, `agentgate` elsewhere). Verify the download against `SHA256SUMS.txt` in the same release.
 
 | Platform | Asset |
 |---|---|
@@ -22,7 +22,7 @@ Download from [GitHub Releases](https://github.com/mrjay59/agengate/releases/tag
 | macOS ARM64 | `agentgate-macos-aarch64.zip` |
 
 Direct URL pattern:
-`https://github.com/mrjay59/agengate/releases/download/v0.3.50/<asset>`
+`https://github.com/mrjay59/agengate/releases/download/v0.3.51/<asset>`
 
 ## Modes at a glance
 
@@ -34,7 +34,7 @@ Direct URL pattern:
 | `master` | Coordinator/router. Selects a node per request (least-inflight weighted, sticky sessions) and proxies `/v1/chat/completions` to it (SSE streaming passthrough). Executes locally only if `[cluster.master] can_execute = true`. |
 | `node` | Worker. Auto-joins the master at startup (`POST /internal/cluster/join`), sends periodic heartbeats with real inflight count, executes proxied requests. |
 
-Proven production topology (v0.3.50):
+Proven production topology (v0.3.51):
 
 - Master (router-only, `can_execute = false`): `node-ai` — `http://100.80.212.87:8780`
 - Node: `node-asterisk` — `http://100.67.164.27:8780`
@@ -75,12 +75,12 @@ curl.exe -s http://100.80.212.87:8780/health   # master must be reachable; expec
 ```powershell
 $asset = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'agentgate-windows-aarch64.zip' } else { 'agentgate-windows-x86_64.zip' }
 New-Item -ItemType Directory -Force "$env:USERPROFILE\bin", "$env:USERPROFILE\.config\agentgate", "$env:LOCALAPPDATA\Temp\opencode"
-Invoke-WebRequest "https://github.com/mrjay59/agengate/releases/download/v0.3.50/$asset" -OutFile "$env:USERPROFILE\Downloads\$asset"
+Invoke-WebRequest "https://github.com/mrjay59/agengate/releases/download/v0.3.51/$asset" -OutFile "$env:USERPROFILE\Downloads\$asset"
 # optional but recommended: compare Get-FileHash output with SHA256SUMS.txt from the release page
 Get-FileHash "$env:USERPROFILE\Downloads\$asset" -Algorithm SHA256
 Expand-Archive -Force "$env:USERPROFILE\Downloads\$asset" "$env:USERPROFILE\Downloads\agentgate-extract"
 Move-Item -Force "$env:USERPROFILE\Downloads\agentgate-extract\agentgate.exe" "$env:USERPROFILE\bin\agentgate.exe"
-& "$env:USERPROFILE\bin\agentgate.exe" --version   # expect: agentgate 0.3.50
+& "$env:USERPROFILE\bin\agentgate.exe" --version   # expect: agentgate 0.3.51
 ```
 
 ### Step 2: create the node config
@@ -202,12 +202,12 @@ Get-ScheduledTask -TaskName 'AgentGate-Node-Local'
 ```powershell
 # On the new node:
 curl.exe -s http://127.0.0.1:8780/health
-# On any tailnet device (or the master): the new node_id MUST appear, healthy, version 0.3.50
+# On any tailnet device (or the master): the new node_id MUST appear, healthy, version 0.3.51
 curl.exe -s http://100.80.212.87:8780/internal/cluster/nodes
 curl.exe -s http://100.80.212.87:8780/internal/cluster/status
 ```
 
-The install is done only when the master registry lists your `node_id` with `"healthy": true` and `"version": "0.3.50"`, and a chat request sent to the **master** URL executes on a node. See [Verification](#verification-checklist) and `docs/agentgate-cluster.md`.
+The install is done only when the master registry lists your `node_id` with `"healthy": true` and `"version": "0.3.51"`, and a chat request sent to the **master** URL executes on a node. See [Verification](#verification-checklist) and `docs/agentgate-cluster.md`.
 
 ---
 
@@ -230,11 +230,11 @@ curl -s http://100.80.212.87:8780/health   # expect {"status":"ok"}
 ```bash
 cd /tmp
 ARCH=$(uname -m)   # x86_64 or aarch64
-curl -fLO "https://github.com/mrjay59/agengate/releases/download/v0.3.50/agentgate-linux-${ARCH}.zip"
+curl -fLO "https://github.com/mrjay59/agengate/releases/download/v0.3.51/agentgate-linux-${ARCH}.zip"
 sha256sum "agentgate-linux-${ARCH}.zip"   # compare with SHA256SUMS.txt from the release
 unzip -o "agentgate-linux-${ARCH}.zip"
 sudo install -m 0755 agentgate /usr/local/bin/agentgate
-agentgate --version    # expect: agentgate 0.3.50
+agentgate --version    # expect: agentgate 0.3.51
 ```
 
 > **Old-glibc hosts (Debian 11 / Proxmox VE 7, `GLIBC_2.34 not found`):** since v0.3.46 the Linux x86_64 ZIP contains a **statically linked musl** binary with no glibc version requirement — just download, extract, and install it (no apt or compiler needed on the host). Releases up to v0.3.45 ship a dynamic-glibc x86_64 binary (needs glibc <= 2.35, i.e. Debian 12 / Ubuntu 22.04+); on such old hosts use the v0.3.46+ static build or build from source. Recommended on Proxmox anyway: run AgentGate inside a Debian 12 LXC/VM instead of on the hypervisor host. **Never upgrade glibc on a Proxmox host just for this binary.** The Linux ARM64 build remains dynamic glibc <= 2.35 for now (Debian 12+).
@@ -291,7 +291,7 @@ sudo systemctl enable --now agentgate
 sudo systemctl status agentgate --no-pager
 curl -s http://127.0.0.1:8780/health            # {"status":"ok"}
 journalctl -u agentgate -n 100 --no-pager       # look for startup + cluster join lines
-curl -s http://100.80.212.87:8780/internal/cluster/nodes   # new node_id present, healthy=true, version 0.3.50
+curl -s http://100.80.212.87:8780/internal/cluster/nodes   # new node_id present, healthy=true, version 0.3.51
 ```
 
 > **Subsequent updates without SSH:** once this node has `join_token`/`node_auth_token` configured (or `allow_binary_update = true` in `[cluster]`), the next release binary can be pushed from the master — see "Update binary via master (tanpa SSH)" in `docs/agentgate-cluster.md`.
@@ -399,7 +399,7 @@ A Windows master works the same way (binary + master config + launcher/task from
 ## 6) macOS (binary + launchd/manual)
 
 ```bash
-curl -fLO https://github.com/mrjay59/agengate/releases/download/v0.3.50/agentgate-macos-$(uname -m | sed 's/x86_64/x86_64/;s/arm64/aarch64/').zip
+curl -fLO https://github.com/mrjay59/agengate/releases/download/v0.3.51/agentgate-macos-$(uname -m | sed 's/x86_64/x86_64/;s/arm64/aarch64/').zip
 unzip -o agentgate-macos-*.zip
 sudo install -m 0755 agentgate /usr/local/bin/agentgate
 mkdir -p ~/.config/agentgate
@@ -476,7 +476,7 @@ Notes: the container contains only AgentGate — CLI providers (e.g. `opencode`)
 Run after any install (standalone, node, or master):
 
 ```bash
-# Version (expect: agentgate 0.3.50)
+# Version (expect: agentgate 0.3.51)
 agentgate --version
 
 # Health
@@ -495,13 +495,13 @@ curl -s http://<master-url>/internal/cluster/status
 # Linux:    journalctl -u agentgate -f
 ```
 
-End-to-end cluster check: send a chat completion to the **master** URL. It should be proxied to a healthy node (check the master/node logs; the response provenance shows the executing node). A node install is complete only when its `node_id` appears in the master registry as healthy on version 0.3.50.
+End-to-end cluster check: send a chat completion to the **master** URL. It should be proxied to a healthy node (check the master/node logs; the response provenance shows the executing node). A node install is complete only when its `node_id` appears in the master registry as healthy on version 0.3.51.
 
 ---
 
 ## VPS deploy checklist
 
-- [ ] **Binary installed**: `/usr/local/bin/agentgate` (or known Windows/macOS path); `--version` reports 0.3.50.
+- [ ] **Binary installed**: `/usr/local/bin/agentgate` (or known Windows/macOS path); `--version` reports 0.3.51.
 - [ ] **Config placed**: known path (`/etc/agentgate/agentgate.toml`, `/root/.config/agentgate.toml`, or `%USERPROFILE%\.config\agentgate\...`), readable by the service user.
 - [ ] **API keys set**: `server.api_keys` has strong random keys before any non-loopback bind; same keys on master + nodes.
 - [ ] **Bind address safe**: `127.0.0.1` + reverse proxy, or tailnet-only `0.0.0.0` with keys; never public without keys.
@@ -509,7 +509,7 @@ End-to-end cluster check: send a chat completion to the **master** URL. It shoul
 - [ ] **Service supervision**: systemd enabled + `Restart=on-failure`, or Windows Scheduled Task `AgentGate-Node-Local` registered and tested.
 - [ ] **Provider CLIs installed**: required CLIs on `PATH` **for the service user/session**, with provider auth configured.
 - [ ] **Provider secrets**: environment variables/systemd `Environment=`/drop-ins; no secrets in git.
-- [ ] **Health + join verified**: `/health` OK; for nodes, master `/internal/cluster/nodes` shows the node healthy at 0.3.50.
+- [ ] **Health + join verified**: `/health` OK; for nodes, master `/internal/cluster/nodes` shows the node healthy at 0.3.51.
 - [ ] **Logs monitored**: Windows err log or `journalctl -u agentgate`.
 - [ ] **Update plan**: back up old binary, replace, restart, re-run verification (version + health + registry).
 
@@ -546,7 +546,7 @@ Replace the binary with the new release asset, restart the service/task, then re
 | Windows: service/task starts but provider CLI not found | `opencode` not on `PATH` for the task's user/session | `where.exe opencode` in the same session context; install/configure the CLI for that user | This guide, "Before you install" |
 | Windows: launcher `.ps1` blocked | Execution policy | The Scheduled Task uses `-ExecutionPolicy Bypass`; for manual runs use `powershell -ExecutionPolicy Bypass -File ...` | This guide, section 1 |
 | Linux: gateway runs but provider calls fail | CLI missing from systemd `PATH`/home for the service user | `systemctl show agentgate -p Environment`; install CLIs under `/usr/local/bin` and configure provider auth for the service user (proven cluster nodes centralize this under `/root`) | This guide, sections 2/4 |
-| `version 'GLIBC_2.32/2.33/2.34' not found` (e.g. Debian 11 / Proxmox VE 7 host) | Pre-v0.3.50 release binary built against newer glibc than the host provides | Use the static musl Linux x86_64 build (v0.3.50+; no apt/compiler needed), build from source on that host, or run AgentGate in a Debian 12 LXC/VM. Do **not** upgrade glibc on a Proxmox hypervisor host | This guide, section 2 |
+| `version 'GLIBC_2.32/2.33/2.34' not found` (e.g. Debian 11 / Proxmox VE 7 host) | Pre-v0.3.51 release binary built against newer glibc than the host provides | Use the static musl Linux x86_64 build (v0.3.51+; no apt/compiler needed), build from source on that host, or run AgentGate in a Debian 12 LXC/VM. Do **not** upgrade glibc on a Proxmox hypervisor host | This guide, section 2 |
 | `401 Unauthorized` | Missing/wrong `Authorization: Bearer ...` key | Match client key to `server.api_keys` (same key on master + nodes); restart after config change | [`README.md`](./README.md) |
 | `model not found` | Model not configured/discovered | Check `/v1/models`, provider config, provider CLI install, model cache/ID | [`agentgate.example.toml`](./agentgate.example.toml), [`docs/http_gateway.md`](./docs/http_gateway.md) |
 | `ECONNREFUSED` / connection refused | Service not running/listening, wrong host/port, firewall/tailnet path blocked | `systemctl status`/task state, service logs, `curl` the exact bind address:port from the expected client side | [`docs/LINUX_VPS_DIAGNOSIS.md`](./docs/LINUX_VPS_DIAGNOSIS.md) |

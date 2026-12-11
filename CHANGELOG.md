@@ -1,5 +1,17 @@
 # Changelog — AgentGate
 
+## 0.3.51 — 2026-12-11
+
+### Fix: streaming cluster requests blocked by quota no-spawn guard
+- Regression in 0.3.50: the streaming preemptive reroute was skipped for
+  cluster-proxied requests, but the no-spawn guard below it still
+  returned `quota_exceeded: ... is quota-disabled and no healthy free
+  alternative is available` instantly whenever the requested model was
+  locally quota-disabled — even though healthy alternatives existed.
+  The guard is now subject to the same `quota_failover_allowed` check:
+  cluster first attempts actually try the requested model, and the
+  in-stream free-forever failover remains the safety net.
+
 ## 0.3.50 — 2026-12-11
 
 ### Streaming: first-token timeout retry

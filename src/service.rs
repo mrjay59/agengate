@@ -3122,7 +3122,7 @@ impl ServiceRegistry {
                         let key = if ml.starts_with("agg/") { ml[4..].to_string() } else { ml.clone() };
                         quota_state_clone.read().await.is_disabled(&key, now)
                     };
-                    if disabled {
+                    if disabled && quota_failover_allowed(&req) {
                         crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                         let _ = tx.send(RunEvent::Error {
                             message: format!(
