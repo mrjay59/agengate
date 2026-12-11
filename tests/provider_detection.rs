@@ -39,7 +39,7 @@ fn test_parse_models_output_plain() {
         strip_ansi: true,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
 
     let output = "model-a\nmodel-b\nmodel-c";
     let result = provider.parse_models_output(&output);
@@ -58,7 +58,7 @@ fn test_parse_models_output_json_array() {
         strip_ansi: false,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
 
     let output = r#"["gpt-4","gpt-3.5-turbo","claude-3-opus"]"#;
     let result = provider.parse_models_output(&output);
@@ -77,7 +77,7 @@ fn test_parse_models_output_json_object() {
         strip_ansi: false,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
 
     let output = r#"{"models":["model1","model2"]}"#;
     let result = provider.parse_models_output(&output);
@@ -96,7 +96,7 @@ fn test_parse_models_output_with_ansi() {
         strip_ansi: true,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
 
     let output = "\x1b[1;32mmodel-a\x1b[0m\n\x1b[33mmodel-b\x1b[0m\nmodel-c";
     let result = provider.parse_models_output(&output);
@@ -116,7 +116,7 @@ fn test_check_available_opencode() {
         ..Default::default()
     };
 
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
     let result = futures::executor::block_on(provider.check_available());
     println!("check_available result: {}", result);
 
@@ -137,7 +137,7 @@ async fn test_check_available_ollama() {
         ..Default::default()
     };
 
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
     let result = provider.check_available().await;
     println!("ollama check_available result: {}", result);
     // Must not panic; availability depends on the host environment.

@@ -16,6 +16,7 @@ async fn rs0_first_reasoning_arrives_before_completion() {
         strip_ansi: false,
         models: vec![],
         is_available: true,
+        runtime_ctx: None,
     };
 
     let (tx, mut rx) = mpsc::channel(128);

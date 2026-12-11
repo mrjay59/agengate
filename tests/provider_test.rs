@@ -13,7 +13,7 @@ async fn test_provider_not_available() {
         strip_ansi: false,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
     assert!(!provider.check_available().await);
 }
 
@@ -29,7 +29,7 @@ async fn test_provider_set_available() {
         strip_ansi: false,
         ..Default::default()
     };
-    let mut provider = CliProviderImpl::new(config);
+    let mut provider = CliProviderImpl::new(config, None);
     assert!(!provider.is_available());
     provider.set_available(true);
     assert!(provider.is_available());
@@ -49,7 +49,7 @@ async fn test_provider_scan_models() {
         strip_ansi: false,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
     let models = provider.scan_models().await.unwrap();
     assert_eq!(models.len(), 2);
     assert!(models.contains(&"model-a".to_string()));
@@ -68,7 +68,7 @@ async fn test_parse_models_output_ansi() {
         strip_ansi: true,
         ..Default::default()
     };
-    let provider = CliProviderImpl::new(config);
+    let provider = CliProviderImpl::new(config, None);
     // test parsing logic via a helper or direct test of output parsing
     let _raw = "\x1b[32mmodel-1\x1b[0m\nmodel-2";
     // We test parse_models_output by adding a pub test method or checking via scan_models mock if needed.
