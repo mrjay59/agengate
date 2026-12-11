@@ -234,6 +234,8 @@ sudo install -m 0755 agentgate /usr/local/bin/agentgate
 agentgate --version    # expect: agentgate 0.3.45
 ```
 
+> **Old-glibc hosts (Debian 11 / Proxmox VE 7, `GLIBC_2.34 not found`):** releases up to v0.3.45 ship a dynamic-glibc x86_64 binary (needs glibc ≤ 2.35, i.e. Debian 12 / Ubuntu 22.04+). From the next release the Linux x86_64 ZIP contains a **statically linked musl** binary with no glibc version requirement. Until then, on such hosts either build from source (`cargo build --release` on the host itself) or — recommended on Proxmox — run AgentGate inside a Debian 12 LXC/VM instead of on the hypervisor host. **Never upgrade glibc on a Proxmox host just for this binary.** The Linux ARM64 build remains dynamic glibc ≤ 2.35 for now (Debian 12+).
+
 ### Step 2: create the node config
 
 Copy a known-good full config from an existing Linux node (`/root/.config/agentgate.toml` on `node-asterisk`) and change only `[cluster] node_id` / `node_url`, or start from `agentgate.example.toml` and apply the same fragments as in the Windows section above (server/defaults/provider/bridge/limits/cluster). Target path on the proven nodes:
@@ -539,6 +541,7 @@ Replace the binary with the new release asset, restart the service/task, then re
 | Windows: service/task starts but provider CLI not found | `opencode` not on `PATH` for the task's user/session | `where.exe opencode` in the same session context; install/configure the CLI for that user | This guide, "Before you install" |
 | Windows: launcher `.ps1` blocked | Execution policy | The Scheduled Task uses `-ExecutionPolicy Bypass`; for manual runs use `powershell -ExecutionPolicy Bypass -File ...` | This guide, section 1 |
 | Linux: gateway runs but provider calls fail | CLI missing from systemd `PATH`/home for the service user | `systemctl show agentgate -p Environment`; install CLIs under `/usr/local/bin` and configure provider auth for the service user (proven cluster nodes centralize this under `/root`) | This guide, sections 2/4 |
+| `version 'GLIBC_2.32/2.33/2.34' not found` (e.g. Debian 11 / Proxmox VE 7 host) | Release binary built against newer glibc than the host provides (releases ≤ v0.3.45) | Use the static musl Linux x86_64 build (next release), build from source on that host (`cargo build --release`), or run AgentGate in a Debian 12 LXC/VM. Do **not** upgrade glibc on a Proxmox hypervisor host | This guide, section 2 |
 | `401 Unauthorized` | Missing/wrong `Authorization: Bearer ...` key | Match client key to `server.api_keys` (same key on master + nodes); restart after config change | [`README.md`](./README.md) |
 | `model not found` | Model not configured/discovered | Check `/v1/models`, provider config, provider CLI install, model cache/ID | [`agentgate.example.toml`](./agentgate.example.toml), [`docs/http_gateway.md`](./docs/http_gateway.md) |
 | `ECONNREFUSED` / connection refused | Service not running/listening, wrong host/port, firewall/tailnet path blocked | `systemctl status`/task state, service logs, `curl` the exact bind address:port from the expected client side | [`docs/LINUX_VPS_DIAGNOSIS.md`](./docs/LINUX_VPS_DIAGNOSIS.md) |
