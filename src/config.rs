@@ -1120,6 +1120,9 @@ priority_tool_prefixes = ["team_", "aionui-team", "vps-mcp", "vps_", "list_nodes
 
 # Rendered-conversation limits actually used by the CLI/bridge provider.
 # A replay re-sends the whole transcript, so this budget must stay small.
+# The history window snaps to a clean tool-exchange boundary (never starts
+# on an orphan tool result) and extends to the latest user instruction; the
+# latest dropped instruction and recent tool actions are pinned above it.
 [limits]
 max_inject = 64
 max_tools = 256

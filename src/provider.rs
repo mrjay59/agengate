@@ -1251,7 +1251,7 @@ pub fn bridge_turn_timeout() -> std::time::Duration {
 /// to counter stale assistant claims in long histories ("no local exec tool,
 /// run this manually in PowerShell") that make the model refuse working
 /// bridged tools (ExecCommand/Read/Glob/...) turn after turn.
-const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls).";
+const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls). Never write simulated [assistant]/[user] dialogue, narrate planned calls without actually making them, or claim an action succeeded, completed, or produced a result unless that tool result actually appears above; if this response makes no tool call, it must be a final answer to the user, not a plan or a simulation.";
 
 /// FIX-FALSE-CLAIM-SCRUB: stale assistant turns that falsely claim local
 /// tools are unavailable ("Tidak ada tool execCommand lokal…", "Tak bisa
@@ -1347,6 +1347,61 @@ fn build_path_history_block(paths: &[String]) -> Option<String> {
     ))
 }
 
+/// A user-role message that carries a real instruction, as opposed to an
+/// AionUI compaction/continuation summary blob, which must never be pinned
+/// or treated as the current task.
+fn is_genuine_user_instruction(content: Option<&str>) -> bool {
+    let c = match content {
+        Some(c) => c.trim(),
+        None => return false,
+    };
+    if c.is_empty() {
+        return false;
+    }
+    if c.starts_with("[Conversation compacted]")
+        || c.starts_with("This session is being continued from a previous conversation")
+    {
+        return false;
+    }
+    true
+}
+
+/// Compact `[recent actions before window]` block: the last tool executions
+/// from the dropped prefix (name + argument preview + short result preview),
+/// so the model can see which steps are already done instead of restarting
+/// the task or inventing progress. Bounded to the last 8 executions / ~2 KB.
+fn build_recent_actions_block(prefix: &[crate::types::ChatMessage]) -> Option<String> {
+    use crate::types::MessageRole;
+    use std::collections::HashMap;
+
+    let mut results: HashMap<String, String> = HashMap::new();
+    for m in prefix.iter().filter(|m| matches!(m.role, MessageRole::Tool)) {
+        if let (Some(id), Some(content)) = (m.tool_call_id.as_deref(), m.content.as_deref()) {
+            let one_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+            results.entry(id.to_string()).or_insert_with(|| clip(&one_line, 160).to_string());
+        }
+    }
+    let mut entries: Vec<String> = Vec::new();
+    for m in prefix.iter().filter(|m| matches!(m.role, MessageRole::Assistant)) {
+        if let Some(calls) = m.tool_calls.as_deref() {
+            for call in calls {
+                let args = call.function.arguments.split_whitespace().collect::<Vec<_>>().join(" ");
+                let res = match results.get(&call.id) {
+                    Some(r) if !r.is_empty() => format!(" -> {}", r),
+                    _ => String::new(),
+                };
+                entries.push(format!("- {}({}){}", call.function.name, clip(&args, 140), res));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let keep_from = entries.len().saturating_sub(8);
+    let body = entries[keep_from..].join("\n");
+    Some(format!("[recent actions before window]\n{}", clip(&body, 2048)))
+}
+
 /// FIX-SESSION-HISTORY-POINTER: derive the on-disk location of the full
 /// AionUI conversation history from the client cwd hint
 /// (`...\aionrs-temp-<id>`) so the model can search older messages itself
@@ -1394,11 +1449,33 @@ pub fn render_conversation(
     // A single giant result must not crowd out the rest of the conversation.
     let per_part = max_result_bytes.unwrap_or(32768).min(8_192);
     let history_window = max_history_messages.unwrap_or(0);
-    let windowed_messages: &[crate::types::ChatMessage] = if history_window > 0 && messages.len() > history_window {
-        &messages[messages.len() - history_window..]
+    // FIX-WINDOW-SNAP: a raw last-N cut often starts mid tool-exchange (an
+    // orphan tool result whose Assistant call is outside the window) and can
+    // drop the current user instruction entirely, leaving the model to guess
+    // the next step or simulate progress. Snap the start back to a clean
+    // boundary: never begin on a Tool result, and extend (bounded) to include
+    // the latest genuine user instruction so it stays visible in-flow. The
+    // byte budget below remains the ultimate bound.
+    let mut window_start_idx = if history_window > 0 {
+        messages.len().saturating_sub(history_window)
     } else {
-        messages
+        0
     };
+    if history_window > 0 && window_start_idx > 0 {
+        while window_start_idx > 0 && matches!(messages[window_start_idx].role, MessageRole::Tool) {
+            window_start_idx -= 1;
+        }
+        let extend_cap = history_window.saturating_mul(2).max(history_window + 8);
+        if let Some(rel) = messages[..window_start_idx]
+            .iter()
+            .rposition(|m| matches!(m.role, MessageRole::User) && is_genuine_user_instruction(m.content.as_deref()))
+        {
+            if window_start_idx - rel <= extend_cap {
+                window_start_idx = rel;
+            }
+        }
+    }
+    let windowed_messages: &[crate::types::ChatMessage] = &messages[window_start_idx..];
 
     // FIX-CONTEXT-PIN: in long sessions the last-N window drops the original
     // user task, leaving only a [tool result] block as the newest context.
@@ -1406,15 +1483,22 @@ pub fn render_conversation(
     // and the turn stops ("raw content, connection cut, nothing continues").
     // Pin the first user task (bounded clip) into the rendered prompt and
     // reserve budget for both the pin and the continuation nudge below.
-    let window_start_idx = messages.len() - windowed_messages.len();
+    // Pin the LATEST genuine user instruction dropped by the window (not the
+    // first one: in long multi-task sessions the first user message is stale
+    // or an AionUI compaction summary, which actively misleads the model
+    // into reviving an old task or simulating the conversation format).
     let pinned_task: Option<String> = if window_start_idx > 0 {
-        messages.iter().take(window_start_idx)
-            .filter(|m| matches!(m.role, MessageRole::User))
-            .find_map(|m| m.content.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()))
-            .map(|c| format!("[user task]\n{}", clip(c, 4096)))
+        messages[..window_start_idx]
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, MessageRole::User) && is_genuine_user_instruction(m.content.as_deref()))
+            .and_then(|m| m.content.as_deref())
+            .map(|c| format!("[user task]\n{}", clip(c.trim(), 4096)))
     } else {
         None
     };
+    // Step continuity for the dropped prefix (see build_recent_actions_block).
+    let recent_actions_block = build_recent_actions_block(&messages[..window_start_idx]);
     // FIX-SYSTEM-FORWARD (bridge): forward client/AionUI assistant system
     // messages (clipped, budget-reserved, pinned like the user task) instead
     // of dropping them. Dropping made assistant config (language, rule
@@ -1444,6 +1528,7 @@ pub fn render_conversation(
     };
     let reserved = pinned_task.as_ref().map(|p| p.len() + 2).unwrap_or(0)
         + pinned_system.as_ref().map(|p| p.len() + 2).unwrap_or(0)
+        + recent_actions_block.as_ref().map(|p| p.len() + 2).unwrap_or(0)
         + path_history_block.as_ref().map(|p| p.len() + 2).unwrap_or(0)
         + continue_nudge.map(|n| n.len()).unwrap_or(0)
         + TOOL_AVAILABILITY_NOTE.len();
@@ -1534,6 +1619,10 @@ pub fn render_conversation(
     }
     if let Some(pinned) = &pinned_system {
         out.push_str(pinned);
+        out.push_str("\n\n");
+    }
+    if let Some(block) = &recent_actions_block {
+        out.push_str(block);
         out.push_str("\n\n");
     }
     if let Some(block) = &path_history_block {

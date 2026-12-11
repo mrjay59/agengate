@@ -7,6 +7,7 @@ use agentgate::bridge::ToolSchema;
 use agentgate::config::ProviderConfig;
 use agentgate::provider::BridgeCliProvider;
 use agentgate::service::ServiceRegistry;
+use agentgate::types::{ChatMessage, FunctionCall, MessageRole, ToolCall};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use std::sync::Arc;
@@ -60,7 +61,7 @@ async fn rpc(
 #[tokio::test]
 async fn bridge_cli_provider_registers_reachable_session() {
     let registry = Arc::new(ServiceRegistry::new());
-    let provider = BridgeCliProvider::with_bridge(provider_config(), Some(registry.bridge.clone()), None, None)
+    let provider = BridgeCliProvider::with_bridge(provider_config(), Some(registry.bridge.clone()), None, None, None)
         .expect("gemini bridge provider");
 
     let (session_id, token) = provider
@@ -99,7 +100,7 @@ async fn bridge_cli_provider_registers_reachable_session() {
 
 #[tokio::test]
 async fn bridge_cli_provider_without_bridge_returns_none() {
-    let provider = BridgeCliProvider::with_bridge(provider_config(), None, None, None).expect("factory");
+    let provider = BridgeCliProvider::with_bridge(provider_config(), None, None, None, None).expect("factory");
     assert!(provider.register_session(demo_tools()).await.is_none());
 }
 
@@ -111,7 +112,7 @@ fn build_cli_provider_selects_bridge_for_opencode() {
         bridge: true,
         ..Default::default()
     };
-    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None);
+    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None, None);
     assert_eq!(provider.id(), "opencode");
     assert!(provider.is_bridge());
 }
@@ -124,7 +125,7 @@ fn build_cli_provider_honours_bridge_false() {
         bridge: false,
         ..Default::default()
     };
-    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None);
+    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None, None);
     assert_eq!(provider.id(), "opencode");
     assert!(!provider.is_bridge());
 }
@@ -137,7 +138,7 @@ fn build_cli_provider_falls_back_for_unknown_agent() {
         bridge: true,
         ..Default::default()
     };
-    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None);
+    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None, None);
     assert!(!provider.is_bridge());
 }
 
@@ -169,13 +170,109 @@ fn render_conversation_keeps_roles_tool_calls_and_results() {
     ];
 
     let rendered = agentgate::provider::render_conversation(&messages, None, None, None);
-    // IMPL-TOOL-02: system messages are stripped from rendered output (passed via CLI --system flag)
-    assert!(!rendered.contains("[system]"));
+    // FIX-SYSTEM-FORWARD: system messages are forwarded clipped and pinned
+    // at the top of the rendered prompt (previously stripped entirely).
+    assert!(rendered.contains("[system]\nkamu asisten"));
     assert!(rendered.contains("[user]"));
     assert!(rendered.contains("name=write_file"));
     assert!(rendered.contains(r#"{"path":"hello.txt"}"#));
     assert!(rendered.contains("[tool result id=call_1"));
     assert!(rendered.contains("OK: 4 bytes"));
+}
+
+fn render_tu(id: &str, name: &str, args: &str) -> ChatMessage {
+    ChatMessage {
+        role: MessageRole::Assistant,
+        content: None,
+        tool_calls: Some(vec![ToolCall {
+            id: id.to_string(),
+            r#type: "function".to_string(),
+            function: FunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }]),
+        ..Default::default()
+    }
+}
+
+fn render_tr(id: &str, name: &str, out: &str) -> ChatMessage {
+    ChatMessage::tool_result(id.to_string(), name.to_string(), out.to_string())
+}
+
+#[test]
+fn render_window_snaps_to_latest_user_and_pins_latest_dropped() {
+    let mut messages = vec![
+        ChatMessage::text("user", "[Conversation compacted] summary lama yang panjang sekali"),
+        ChatMessage::text("user", "TASK-ALPHA lakukan instalasi awal"),
+        render_tu("call_a1", "ExecCommand", r#"{"cmd":"step-a1"}"#),
+        render_tr("call_a1", "ExecCommand", "A1-DONE"),
+        ChatMessage::text("user", "TASK-BETA lanjutkan verifikasi docker"),
+    ];
+    for i in 0..14 {
+        messages.push(render_tu(
+            &format!("call_b{i}"),
+            "run_command",
+            &format!(r#"{{"command":"step-b{i}"}}"#),
+        ));
+        messages.push(render_tr(&format!("call_b{i}"), "run_command", &format!("B{i}-DONE")));
+    }
+
+    let rendered = agentgate::provider::render_conversation(&messages, Some(24000), None, Some(12));
+
+    // Latest instruction is extended into the window as a normal user block.
+    assert!(rendered.contains("[user]\nTASK-BETA"), "latest user instruction must be in-window:\n{rendered}");
+    // Pin is the latest genuine dropped instruction; the compaction blob is skipped.
+    assert!(rendered.contains("[user task]\nTASK-ALPHA"), "pin must be latest dropped genuine instruction:\n{rendered}");
+    assert!(!rendered.contains("[Conversation compacted]"));
+    // Step continuity for the dropped prefix.
+    assert!(rendered.contains("[recent actions before window]"), "recent actions block missing:\n{rendered}");
+    assert!(rendered.contains("step-a1"));
+    assert!(rendered.contains("A1-DONE"));
+    // No orphan tool result: call_b8's call precedes its result.
+    let call_pos = rendered.find("step-b8").expect("call_b8 in window");
+    let res_pos = rendered.find("B8-DONE").expect("result b8 in window");
+    assert!(call_pos < res_pos);
+    assert!(rendered.contains("4 earlier messages omitted"), "dropped marker:\n{rendered}");
+}
+
+#[test]
+fn render_window_never_starts_on_orphan_tool_result() {
+    let messages = vec![
+        ChatMessage::text("user", "TASK-GAMMA kerjakan urutan"),
+        render_tu("call_1", "write_file", r#"{"path":"a.txt"}"#),
+        render_tr("call_1", "write_file", "OK1-DONE"),
+        render_tu("call_2", "run_command", r#"{"command":"step-c2"}"#),
+        render_tr("call_2", "run_command", "OK2-DONE"),
+        ChatMessage::text("assistant", "lanjutkan"),
+        ChatMessage::text("assistant", "hampir selesai"),
+    ];
+
+    // window=3: raw cut would start on call_2's tool result (orphan).
+    let rendered = agentgate::provider::render_conversation(&messages, Some(24000), None, Some(3));
+    let call_pos = rendered.find("step-c2").expect("call_2 must be included after snap");
+    let res_pos = rendered.find("OK2-DONE").expect("result call_2 present");
+    assert!(call_pos < res_pos, "tool result must not be orphaned:\n{rendered}");
+    assert!(rendered.contains("OK1-DONE"), "extension to latest user keeps earlier exchange:\n{rendered}");
+}
+
+#[test]
+fn render_respects_budget_with_huge_tool_results() {
+    let mut messages = vec![ChatMessage::text("user", "TASK-DELTA proses semua")];
+    for i in 0..16 {
+        messages.push(render_tu(
+            &format!("call_h{i}"),
+            "run_command",
+            &format!(r#"{{"command":"h{i}"}}"#),
+        ));
+        let body = format!("H{i}-START {}", "y".repeat(20000));
+        messages.push(render_tr(&format!("call_h{i}"), "run_command", &body));
+    }
+
+    let rendered = agentgate::provider::render_conversation(&messages, Some(24000), None, Some(12));
+    assert!(rendered.len() <= 24000 + 512, "rendered {} exceeds budget", rendered.len());
+    assert!(rendered.contains("H15-START"), "newest result must survive");
+    assert!(!rendered.contains("H0-START"), "oldest huge result must be dropped");
 }
 
 #[test]
@@ -186,7 +283,7 @@ fn build_cli_provider_selects_bridge_for_ollama_cli_mode() {
         ollama_mode: Some("cli".to_string()),
         ..Default::default()
     };
-    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None);
+    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None, None);
     assert_eq!(provider.id(), "ollama");
     assert!(provider.is_bridge());
 }
@@ -199,7 +296,7 @@ fn build_cli_provider_keeps_ollama_native_by_default() {
         ollama_mode: None,
         ..Default::default()
     };
-    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None);
+    let provider = agentgate::provider::build_cli_provider(&cfg, None, None, None, None);
     assert_eq!(provider.id(), "ollama");
     assert!(!provider.is_bridge());
 }

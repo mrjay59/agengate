@@ -1,5 +1,27 @@
 # Changelog — AgentGate
 
+## Unreleased
+
+### Token saver: turn-aware history window
+- The rendered history window no longer cuts raw last-N messages blindly: it
+  never starts on an orphan tool result and extends (bounded) to include
+  the latest genuine user instruction, so the current tool exchange stays
+  intact instead of leaving the model to guess the next step.
+- The `[user task]` pin now carries the **latest** dropped user instruction
+  (skipping AionUI compaction summaries) instead of the first one, which in
+  long multi-task sessions revived stale tasks.
+- New `[recent actions before window]` block lists the last 8 tool
+  executions from before the window so the model can see which steps are
+  already done instead of restarting or inventing progress.
+- Runtime note now forbids simulated `[assistant]`/`[user]` dialogue and
+  claiming results without a preceding tool result (the "Panggilan
+  paralel:" echo failure mode).
+- Fixed pre-existing compile breakage in
+  `tests/bridge_session_registration_test.rs` (`with_bridge` /
+  `build_cli_provider` gained a `RuntimeContext` parameter), which was
+  failing CI `cargo check`; aligned its system-message assertion with the
+  deliberate system-forwarding pin.
+
 ## 0.3.46 — 2026-12-11
 
 ### Linux binary: static musl (no glibc requirement)
