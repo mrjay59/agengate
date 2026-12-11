@@ -1,5 +1,24 @@
 # Changelog — AgentGate
 
+## Unreleased
+
+### Token saver: instruction protection + client-cleared results
+- The latest genuine user instruction inside the window is now protected
+  from budget eviction (its clip cost is reserved up front and it is
+  rendered separately if it falls in the evicted zone). Previously giant
+  tool results could pack it out entirely, leaving the model with no task
+  at all ("empty memory" greetings mid-task).
+- The `[user task]` pin is suppressed when a genuine instruction survives
+  inside the window (it is protected there instead of duplicated by a
+  stale pin).
+- Tool results the client replaced with `[Tool result cleared]` are
+  rendered with an explicit annotation (output unavailable here; re-run
+  narrowly) instead of a bare placeholder the model misreads.
+- Runtime note: process large CSV/log files via ExecCommand scripts
+  rather than reading them whole, quote paths containing spaces, match
+  filter values semantically (no vs false/0) after inspecting distinct
+  values, and never use the session state file as a data source.
+
 ## 0.3.48 — 2026-12-11
 
 ### Token saver: marked head+tail truncation for tool outputs

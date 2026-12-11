@@ -1251,7 +1251,7 @@ pub fn bridge_turn_timeout() -> std::time::Duration {
 /// to counter stale assistant claims in long histories ("no local exec tool,
 /// run this manually in PowerShell") that make the model refuse working
 /// bridged tools (ExecCommand/Read/Glob/...) turn after turn.
-const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls). Never write simulated [assistant]/[user] dialogue, narrate planned calls without actually making them, or claim an action succeeded, completed, or produced a result unless that tool result actually appears above; if this response makes no tool call, it must be a final answer to the user, not a plan or a simulation. Tool results and tool-call arguments may be truncated in the middle (marked [truncated ... bytes]): a cut-off result does NOT mean the file or output is broken - re-read the specific range (offset/limit) or grep for the missing part instead of rewriting the whole file, and never paste entire file contents into your reply; use Edit/Write tools for changes.";
+const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls). Never write simulated [assistant]/[user] dialogue, narrate planned calls without actually making them, or claim an action succeeded, completed, or produced a result unless that tool result actually appears above; if this response makes no tool call, it must be a final answer to the user, not a plan or a simulation. Tool results and tool-call arguments may be truncated in the middle (marked [truncated ... bytes]): a cut-off result does NOT mean the file or output is broken - re-read the specific range (offset/limit) or grep for the missing part instead of rewriting the whole file, and never paste entire file contents into your reply; use Edit/Write tools for changes. For large CSV/log files, do not read the whole file into context: process it with an ExecCommand script (python/powershell) and report counts, quoting paths that contain spaces. When a filter value does not literally match the data values (e.g. no vs false/0), inspect distinct values first, match semantically, and state the mapping in your report. Never read or edit your own session state file to recover context.";
 
 /// FIX-FALSE-CLAIM-SCRUB: stale assistant turns that falsely claim local
 /// tools are unavailable ("Tidak ada tool execCommand lokal…", "Tak bisa
@@ -1378,7 +1378,12 @@ fn build_recent_actions_block(prefix: &[crate::types::ChatMessage]) -> Option<St
     for m in prefix.iter().filter(|m| matches!(m.role, MessageRole::Tool)) {
         if let (Some(id), Some(content)) = (m.tool_call_id.as_deref(), m.content.as_deref()) {
             let one_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
-            results.entry(id.to_string()).or_insert_with(|| clip(&one_line, 160).to_string());
+            let preview = if one_line.starts_with("[Tool result cleared") {
+                "(cleared by client)".to_string()
+            } else {
+                clip(&one_line, 160).to_string()
+            };
+            results.entry(id.to_string()).or_insert(preview);
         }
     }
     let mut entries: Vec<String> = Vec::new();
@@ -1487,7 +1492,10 @@ pub fn render_conversation(
     // first one: in long multi-task sessions the first user message is stale
     // or an AionUI compaction summary, which actively misleads the model
     // into reviving an old task or simulating the conversation format).
-    let pinned_task: Option<String> = if window_start_idx > 0 {
+    let has_genuine_user_in_window = windowed_messages
+        .iter()
+        .any(|m| matches!(m.role, MessageRole::User) && is_genuine_user_instruction(m.content.as_deref()));
+    let pinned_task: Option<String> = if window_start_idx > 0 && !has_genuine_user_in_window {
         messages[..window_start_idx]
             .iter()
             .rev()
@@ -1533,68 +1541,96 @@ pub fn render_conversation(
         + continue_nudge.map(|n| n.len()).unwrap_or(0)
         + TOOL_AVAILABILITY_NOTE.len();
 
-    let blocks: Vec<String> = windowed_messages
+    // Blocks are built 1:1 against non-System windowed messages; track each
+    // block's windowed position so the latest genuine user instruction can be
+    // protected from budget eviction (below).
+    let mut blocks: Vec<String> = Vec::new();
+    let mut block_positions: Vec<usize> = Vec::new();
+    for (pos, msg) in windowed_messages.iter().enumerate() {
+        let block = match msg.role {
+            // System messages are collected separately as pinned_system
+            // (FIX-SYSTEM-FORWARD) and emitted once at the top, not per-block.
+            MessageRole::System => continue,
+            MessageRole::User => {
+                let Some(content) = msg.content.as_deref().map(|c| c.trim()).filter(|c| !c.is_empty()) else {
+                    continue;
+                };
+                format!("[user]\n{}", content)
+            }
+            MessageRole::Assistant => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(calls) = msg.tool_calls.as_deref() {
+                    for call in calls {
+                        parts.push(format!(
+                            "[assistant tool_call id={} name={}]\n{}",
+                            call.id,
+                            call.function.name,
+                            clip_head_tail(&call.function.arguments, per_part)
+                        ));
+                    }
+                }
+                if let Some(content) = msg.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    // FIX-FALSE-CLAIM-SCRUB: replace stale false
+                    // tool-unavailability claims so they stop poisoning
+                    // later turns (see is_false_tool_unavailability_claim).
+                    let rendered = if is_false_tool_unavailability_claim(content) {
+                        FALSE_CLAIM_PLACEHOLDER
+                    } else {
+                        content.trim()
+                    };
+                    parts.push(format!("[assistant]\n{}", rendered));
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                parts.join("\n")
+            }
+            MessageRole::Tool => {
+                let raw = msg.content.as_deref().unwrap_or("");
+                // The client sometimes replaces tool results with a
+                // "[Tool result cleared]" placeholder before the request
+                // reaches us. Render that explicitly: a bare placeholder
+                // leaves the model blind and it stalls re-investigating
+                // session files instead of re-running the tool narrowly.
+                let content = if raw.trim().starts_with("[Tool result cleared") {
+                    "[cleared by the client before this request - the original output is unavailable here; re-run the tool with a narrower scope (limit/range/grep) if you still need it]".to_string()
+                } else {
+                    clip_head_tail(raw, per_part)
+                };
+                format!(
+                    "[tool result id={} name={}]\n{}",
+                    msg.tool_call_id.as_deref().unwrap_or(""),
+                    msg.name.as_deref().unwrap_or(""),
+                    content
+                )
+            }
+        };
+        blocks.push(block);
+        block_positions.push(pos);
+    }
+
+    // FIX-PROTECT-INSTRUCTION: the latest genuine user instruction inside
+    // the window must survive budget packing. Extending the window to it is
+    // not enough - giant tool results packed newest-first can evict it
+    // again, leaving the model with no task at all.
+    let latest_user_pos = windowed_messages
         .iter()
-        .filter_map(|msg| {
-            let block = match msg.role {
-                // System messages are collected separately as pinned_system
-                // (FIX-SYSTEM-FORWARD) and emitted once at the top, not per-block.
-                MessageRole::System => return None,
-                MessageRole::User => {
-                    let content = msg.content.as_deref()?.trim();
-                    if content.is_empty() {
-                        return None;
-                    }
-                    format!("[user]\n{}", content)
-                }
-                MessageRole::Assistant => {
-                    let mut parts: Vec<String> = Vec::new();
-                    if let Some(calls) = msg.tool_calls.as_deref() {
-                        for call in calls {
-                            parts.push(format!(
-                                "[assistant tool_call id={} name={}]\n{}",
-                                call.id,
-                                call.function.name,
-                                clip_head_tail(&call.function.arguments, per_part)
-                            ));
-                        }
-                    }
-                    if let Some(content) = msg.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                        // FIX-FALSE-CLAIM-SCRUB: replace stale false
-                        // tool-unavailability claims so they stop poisoning
-                        // later turns (see is_false_tool_unavailability_claim).
-                        let rendered = if is_false_tool_unavailability_claim(content) {
-                            FALSE_CLAIM_PLACEHOLDER
-                        } else {
-                            content.trim()
-                        };
-                        parts.push(format!("[assistant]\n{}", rendered));
-                    }
-                    if parts.is_empty() {
-                        return None;
-                    }
-                    parts.join("\n")
-                }
-                MessageRole::Tool => {
-                    let content = clip_head_tail(msg.content.as_deref().unwrap_or(""), per_part);
-                    format!(
-                        "[tool result id={} name={}]\n{}",
-                        msg.tool_call_id.as_deref().unwrap_or(""),
-                        msg.name.as_deref().unwrap_or(""),
-                        content
-                    )
-                }
-            };
-            Some(block)
-        })
-        .collect();
+        .rposition(|m| matches!(m.role, MessageRole::User) && is_genuine_user_instruction(m.content.as_deref()));
+    let protected_block_idx = latest_user_pos
+        .and_then(|pos| block_positions.iter().position(|&p| p == pos));
+    let protected_cost = protected_block_idx.map(|bi| blocks[bi].len() + 1).unwrap_or(0);
 
     // Walk from newest to oldest so the most recent context always survives a
     // truncation (the old code broke out of a forward loop and dropped the
     // tail, i.e. exactly the messages that mattered).
     let mut start = blocks.len();
-    let mut used = reserved;
+    let mut used = reserved + protected_cost;
     for (i, block) in blocks.iter().enumerate().rev() {
+        if Some(i) == protected_block_idx {
+            // Cost already reserved up front; always survives packing.
+            start = i;
+            continue;
+        }
         let cost = block.len() + 1; // +1 for the joining newline
         if used + cost <= budget {
             used += cost;
@@ -1605,7 +1641,9 @@ pub fn render_conversation(
     }
 
     let dropped_by_window = messages.len().saturating_sub(windowed_messages.len());
-    let dropped_total = dropped_by_window + start;
+    let protected_separate_idx = protected_block_idx.filter(|&bi| bi < start);
+    let dropped_total = (dropped_by_window + start)
+        .saturating_sub(if protected_separate_idx.is_some() { 1 } else { 0 });
     let mut out = String::with_capacity(used + 128);
     if dropped_total > 0 {
         out.push_str(&format!(
@@ -1627,6 +1665,10 @@ pub fn render_conversation(
     }
     if let Some(block) = &path_history_block {
         out.push_str(block);
+        out.push_str("\n\n");
+    }
+    if let Some(bi) = protected_separate_idx {
+        out.push_str(&blocks[bi]);
         out.push_str("\n\n");
     }
     if start < blocks.len() {

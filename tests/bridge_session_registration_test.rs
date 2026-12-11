@@ -201,7 +201,7 @@ fn render_tr(id: &str, name: &str, out: &str) -> ChatMessage {
 }
 
 #[test]
-fn render_window_snaps_to_latest_user_and_pins_latest_dropped() {
+fn render_window_snaps_to_latest_user_without_stale_pin() {
     let mut messages = vec![
         ChatMessage::text("user", "[Conversation compacted] summary lama yang panjang sekali"),
         ChatMessage::text("user", "TASK-ALPHA lakukan instalasi awal"),
@@ -222,8 +222,10 @@ fn render_window_snaps_to_latest_user_and_pins_latest_dropped() {
 
     // Latest instruction is extended into the window as a normal user block.
     assert!(rendered.contains("[user]\nTASK-BETA"), "latest user instruction must be in-window:\n{rendered}");
-    // Pin is the latest genuine dropped instruction; the compaction blob is skipped.
-    assert!(rendered.contains("[user task]\nTASK-ALPHA"), "pin must be latest dropped genuine instruction:\n{rendered}");
+    // No stale pin: the latest instruction is protected inside the window,
+    // so no [user task] pin of an older instruction is emitted, and the
+    // compaction blob is skipped entirely.
+    assert!(!rendered.contains("[user task]"), "stale pin must be suppressed when protected in-window:\n{rendered}");
     assert!(!rendered.contains("[Conversation compacted]"));
     // Step continuity for the dropped prefix.
     assert!(rendered.contains("[recent actions before window]"), "recent actions block missing:\n{rendered}");
@@ -302,6 +304,47 @@ fn render_truncates_tool_results_head_tail_with_marker() {
         &rendered[rendered.len().saturating_sub(600)..]
     );
     assert!(rendered.contains("big.go"), "argument head preserved");
+}
+
+#[test]
+fn render_protects_latest_user_from_budget_eviction() {
+    let mut messages = vec![ChatMessage::text("user", "TASK-EPSILON kerjakan langkah ini")];
+    for i in 0..10 {
+        messages.push(render_tu(
+            &format!("call_p{i}"),
+            "run_command",
+            &format!(r#"{{"command":"p{i}"}}"#),
+        ));
+        messages.push(render_tr(
+            &format!("call_p{i}"),
+            "run_command",
+            &format!("P{i} {}", "q".repeat(20000)),
+        ));
+    }
+    messages.push(ChatMessage::text("assistant", "lanjut"));
+
+    let rendered = agentgate::provider::render_conversation(&messages, Some(24000), None, Some(12));
+    assert!(
+        rendered.contains("[user]\nTASK-EPSILON"),
+        "latest instruction must survive budget packing:\n{}",
+        &rendered[..600.min(rendered.len())]
+    );
+    assert!(rendered.contains("P9 "), "newest result survives");
+    assert!(rendered.len() <= 24000 + 1024, "len {}", rendered.len());
+}
+
+#[test]
+fn render_annotates_client_cleared_tool_results() {
+    let messages = vec![
+        ChatMessage::text("user", "baca file data.csv"),
+        render_tu("call_c1", "Read", r#"{"path":"data.csv"}"#),
+        render_tr("call_c1", "Read", "[Tool result cleared]"),
+        ChatMessage::text("assistant", "oke"),
+    ];
+
+    let rendered = agentgate::provider::render_conversation(&messages, None, None, None);
+    assert!(rendered.contains("[cleared by the client"), "cleared annotation:\n{rendered}");
+    assert!(rendered.contains("re-run the tool with a narrower scope"), "recovery guidance:\n{rendered}");
 }
 
 #[test]

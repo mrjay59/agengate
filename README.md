@@ -2,7 +2,7 @@
 
 AgentGate is an OpenAI-compatible AI gateway. It exposes HTTP endpoints like `/v1/chat/completions` and `/v1/models`, then routes requests to CLI agents and HTTP providers behind one API.
 
-**Current version:** `0.3.48`
+**Current version:** `0.3.49`
 
 ## What it does
 
