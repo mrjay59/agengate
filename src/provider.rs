@@ -812,7 +812,7 @@ impl CliProviderImpl {
             if joined.is_empty() {
                 String::new()
             } else {
-                format!("[system]\n{}\n{}\n\n", clip(&joined, 8192), TOOL_AVAILABILITY_NOTE)
+                format!("[system]\n{}\n{}\n\n", clip_head_tail(&joined, 8192), TOOL_AVAILABILITY_NOTE)
             }
         };
         let prompt = request
@@ -1251,7 +1251,7 @@ pub fn bridge_turn_timeout() -> std::time::Duration {
 /// to counter stale assistant claims in long histories ("no local exec tool,
 /// run this manually in PowerShell") that make the model refuse working
 /// bridged tools (ExecCommand/Read/Glob/...) turn after turn.
-const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls). Never write simulated [assistant]/[user] dialogue, narrate planned calls without actually making them, or claim an action succeeded, completed, or produced a result unless that tool result actually appears above; if this response makes no tool call, it must be a final answer to the user, not a plan or a simulation.";
+const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls). Never write simulated [assistant]/[user] dialogue, narrate planned calls without actually making them, or claim an action succeeded, completed, or produced a result unless that tool result actually appears above; if this response makes no tool call, it must be a final answer to the user, not a plan or a simulation. Tool results and tool-call arguments may be truncated in the middle (marked [truncated ... bytes]): a cut-off result does NOT mean the file or output is broken - re-read the specific range (offset/limit) or grep for the missing part instead of rewriting the whole file, and never paste entire file contents into your reply; use Edit/Write tools for changes.";
 
 /// FIX-FALSE-CLAIM-SCRUB: stale assistant turns that falsely claim local
 /// tools are unavailable ("Tidak ada tool execCommand lokal…", "Tak bisa
@@ -1447,7 +1447,7 @@ pub fn render_conversation(
     // so replay prompts grew without bound until the 120 s turn timeout.
     let budget = max_prompt_chars.unwrap_or(24_000);
     // A single giant result must not crowd out the rest of the conversation.
-    let per_part = max_result_bytes.unwrap_or(32768).min(8_192);
+    let per_part = max_result_bytes.unwrap_or(32768).min(16_384);
     let history_window = max_history_messages.unwrap_or(0);
     // FIX-WINDOW-SNAP: a raw last-N cut often starts mid tool-exchange (an
     // orphan tool result whose Assistant call is outside the window) and can
@@ -1493,7 +1493,7 @@ pub fn render_conversation(
             .rev()
             .find(|m| matches!(m.role, MessageRole::User) && is_genuine_user_instruction(m.content.as_deref()))
             .and_then(|m| m.content.as_deref())
-            .map(|c| format!("[user task]\n{}", clip(c.trim(), 4096)))
+            .map(|c| format!("[user task]\n{}", clip_head_tail(c.trim(), 4096)))
     } else {
         None
     };
@@ -1513,7 +1513,7 @@ pub fn render_conversation(
         if joined.is_empty() {
             None
         } else {
-            Some(format!("[system]\n{}", clip(&joined, 8192)))
+            Some(format!("[system]\n{}", clip_head_tail(&joined, 8192)))
         }
     };
     // FIX-PATH-HISTORY: bounded index of every absolute path mentioned in
@@ -1555,7 +1555,7 @@ pub fn render_conversation(
                                 "[assistant tool_call id={} name={}]\n{}",
                                 call.id,
                                 call.function.name,
-                                clip(&call.function.arguments, per_part)
+                                clip_head_tail(&call.function.arguments, per_part)
                             ));
                         }
                     }
@@ -1576,7 +1576,7 @@ pub fn render_conversation(
                     parts.join("\n")
                 }
                 MessageRole::Tool => {
-                    let content = clip(msg.content.as_deref().unwrap_or(""), per_part);
+                    let content = clip_head_tail(msg.content.as_deref().unwrap_or(""), per_part);
                     format!(
                         "[tool result id={} name={}]\n{}",
                         msg.tool_call_id.as_deref().unwrap_or(""),
@@ -1658,6 +1658,28 @@ fn clip(content: &str, limit: usize) -> &str {
         end -= 1;
     }
     &content[..end]
+}
+
+/// Head+tail clip with an explicit middle-truncation marker. A plain
+/// prefix cut is actively misleading for file/log contents: the model sees
+/// a file ending mid-function and concludes the file is syntactically
+/// broken (missing closing braces), then dumps its partial view back as
+/// text instead of using tools. Keeping the tail preserves closing
+/// structure, and the marker tells the model content was cut, not corrupted.
+fn clip_head_tail(content: &str, limit: usize) -> String {
+    if content.len() <= limit {
+        return content.to_string();
+    }
+    let tail_len = limit / 3;
+    let head_len = limit - tail_len;
+    let head = clip(content, head_len);
+    let mut tail_start = content.len() - tail_len;
+    while tail_start < content.len() && !content.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail = &content[tail_start..];
+    let missing = content.len() - head.len() - tail.len();
+    format!("{head}\n...[truncated {missing} bytes in middle; re-read specific ranges if needed]...\n{tail}")
 }
 
 /// Prompt instructions for CLIs/models without native tool calling

@@ -8,7 +8,7 @@ Panduan memasang AgentGate sebagai **node cluster** di host Proxmox VE (diuji di
 
 | Item | Cara cek |
 |---|---|
-| Binary static (v0.3.47+) | `curl -fLO https://github.com/mrjay59/agengate/releases/download/v0.3.47/agentgate-linux-x86_64.zip` berhasil (ukuran ±8,4 MB) |
+| Binary static (v0.3.48+) | `curl -fLO https://github.com/mrjay59/agengate/releases/download/v0.3.48/agentgate-linux-x86_64.zip` berhasil (ukuran ±8,4 MB) |
 | Master terjangkau dari node ini | `curl -s http://100.80.212.87:8780/health` → `{"status":"ok"}` |
 | IP node ini yang bisa dijangkau master | `tailscale ip -4 \| head -1` (IP `100.x` node ini; dipakai sebagai `node_url`) |
 | Provider CLI (opencode) untuk user root | `command -v opencode` — bila kosong, node tetap bisa join + heartbeat, tapi tidak bisa mengeksekusi request (lihat Troubleshooting) |
@@ -23,7 +23,7 @@ Jangan extract langsung di `/tmp` — bila sudah ada direktori bernama `agentgat
 
 ```bash
 mkdir -p /tmp/agx && cd /tmp/agx
-curl -fLO https://github.com/mrjay59/agengate/releases/download/v0.3.47/agentgate-linux-x86_64.zip
+curl -fLO https://github.com/mrjay59/agengate/releases/download/v0.3.48/agentgate-linux-x86_64.zip
 python3 -m zipfile -e agentgate-linux-x86_64.zip .
 ls -l agentgate
 
@@ -32,7 +32,7 @@ install -m 0755 ./agentgate /usr/local/bin/agentgate
 agentgate --version
 ```
 
-Output benar: `agentgate 0.3.47` dua kali (dari `./agentgate` dan dari `/usr/local/bin/agentgate`), tanpa error GLIBC. Langkah `./agentgate --version` itu bukti binary jalan di host ini **sebelum** menimpa binary lama.
+Output benar: `agentgate 0.3.48` dua kali (dari `./agentgate` dan dari `/usr/local/bin/agentgate`), tanpa error GLIBC. Langkah `./agentgate --version` itu bukti binary jalan di host ini **sebelum** menimpa binary lama.
 
 Opsional, verifikasi checksum terhadap `SHA256SUMS.txt` dari halaman rilis yang sama.
 
@@ -100,7 +100,7 @@ Selesai bila **semua** berikut benar:
 
 - `GET /health` di node → `{"status":"ok"}`.
 - Status node sendiri (`/internal/cluster/status` di port 8780 node ini) → `"mode":"node"` (bukan `standalone`).
-- Registry master memuat `node5` dengan `"healthy": true`, `"version": "0.3.47"`, dan `last_seen_ms` bergerak tiap ~10 detik (heartbeat).
+- Registry master memuat `node5` dengan `"healthy": true`, `"version": "0.3.48"`, dan `last_seen_ms` bergerak tiap ~10 detik (heartbeat).
 
 `systemctl status` hijau saja **bukan** bukti join — instance standalone pun akan tampak Running. Yang menentukan adalah dua cek terakhir di atas.
 
@@ -110,7 +110,7 @@ Selesai bila **semua** berikut benar:
 
 | Gejala | Penyebab | Perbaikan |
 |---|---|---|
-| `version 'GLIBC_2.32/2.33/2.34' not found` saat menjalankan `agentgate` | Binary lama (≤ v0.3.45, dynamic glibc) di host Debian 11/PVE 7 | Pakai ZIP **v0.3.47+** (static musl) dari Langkah 1. Jangan upgrade glibc/OS host Proxmox demi binary ini |
+| `version 'GLIBC_2.32/2.33/2.34' not found` saat menjalankan `agentgate` | Binary lama (≤ v0.3.45, dynamic glibc) di host Debian 11/PVE 7 | Pakai ZIP **v0.3.48+** (static musl) dari Langkah 1. Jangan upgrade glibc/OS host Proxmox demi binary ini |
 | `IsADirectoryError: [Errno 21] Is a directory: 'agentgate'` saat extract | Sudah ada direktori `/tmp/agentgate` | Extract ke subfolder baru (`/tmp/agx`) seperti di Langkah 1 |
 | `install: omitting directory 'agentgate'` lalu error GLIBC tetap muncul | Extract gagal sehingga `install` tidak memasang apa pun; binary lama tertinggal | Ulangi Langkah 1 persis (extract ke folder bersih, tes `./agentgate --version`, baru `install`) |
 | `apt-get update` gagal `401 Unauthorized` dari `enterprise.proxmox.com` | Repo enterprise Proxmox tanpa subscription aktif — dan bila dirantai `apt-get update && apt-get install`, seluruh install ikut batal | Nonaktifkan: `mv /etc/apt/sources.list.d/pve-enterprise.list /etc/apt/sources.list.d/pve-enterprise.list.disabled` (nama file bisa beda; cari dengan `grep -rl enterprise.proxmox.com /etc/apt/sources.list.d/`) |
@@ -138,4 +138,4 @@ systemctl daemon-reload
 
 - [INSTALL.md](./INSTALL.md) — panduan instalasi umum semua platform (Windows, Linux, macOS, Docker), termasuk alur node Windows/Linux
 - [docs/agentgate-cluster.md](./docs/agentgate-cluster.md) — mode master/node, routing, batas sesi per node, propagasi disable model
-- [CHANGELOG.md](./CHANGELOG.md) — catatan rilis (0.3.47: binary Linux x86_64 static musl + template `init` terbaru)
+- [CHANGELOG.md](./CHANGELOG.md) — catatan rilis (0.3.48: binary Linux x86_64 static musl + template `init` terbaru)

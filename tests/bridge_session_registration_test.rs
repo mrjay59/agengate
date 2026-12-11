@@ -276,6 +276,35 @@ fn render_respects_budget_with_huge_tool_results() {
 }
 
 #[test]
+fn render_truncates_tool_results_head_tail_with_marker() {
+    let body = format!("HEADMARK {} MIDMARK {}", "a".repeat(4000), "b".repeat(20000));
+    let body = format!("{body} TAILMARK }}");
+    let write_args = format!(r#"{{"path":"big.go","content":"{}"}}"#, "z".repeat(20000));
+    let messages = vec![
+        ChatMessage::text("user", "perbaiki file big.go"),
+        render_tu("call_t1", "Read", r#"{"path":"big.go"}"#),
+        render_tr("call_t1", "Read", &body),
+        render_tu("call_t2", "Write", &write_args),
+    ];
+
+    let rendered = agentgate::provider::render_conversation(&messages, Some(60000), None, None);
+
+    // Tool result: head + tail survive with an explicit middle-truncation
+    // marker, so the model can tell the view was cut (not that the file is
+    // syntactically broken / missing closing braces).
+    assert!(rendered.contains("HEADMARK"), "head preserved");
+    assert!(rendered.contains("MIDMARK"), "head region preserved");
+    assert!(rendered.contains("TAILMARK"), "tail preserved (closing structure visible)");
+    // Tool-call arguments get the same head+tail marker treatment.
+    assert!(
+        rendered.matches("[truncated").count() >= 2,
+        "expected truncation markers on result and arguments:\n{}",
+        &rendered[rendered.len().saturating_sub(600)..]
+    );
+    assert!(rendered.contains("big.go"), "argument head preserved");
+}
+
+#[test]
 fn build_cli_provider_selects_bridge_for_ollama_cli_mode() {
     let cfg = ProviderConfig {
         id: "ollama".to_string(),

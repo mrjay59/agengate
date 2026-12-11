@@ -1,5 +1,19 @@
 # Changelog — AgentGate
 
+## 0.3.48 — 2026-12-11
+
+### Token saver: marked head+tail truncation for tool outputs
+- Tool results and tool-call arguments are now clipped head+tail with an
+  explicit `[truncated N bytes in middle]` marker (per-part cap raised
+  8192 → 16384, still bounded by the total prompt budget). Previously a
+  plain prefix cut made large file reads look syntactically broken (cut
+  mid-function, closing braces missing), causing models to dump entire
+  files back as raw text instead of using Edit/Write tools; the tail
+  (closing structure) is now preserved and the cut is labeled.
+- Runtime note now tells models a marked truncation does not mean the
+  file is broken: re-read specific ranges instead of rewriting whole
+  files, and never paste entire file contents into a reply.
+
 ## 0.3.47 — 2026-12-11
 
 ### Token saver: turn-aware history window

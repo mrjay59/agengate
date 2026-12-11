@@ -1,6 +1,6 @@
 [package]
 name = "agentgate"
-version = "0.3.47"
+version = "0.3.48"
 edition = "2021"
 default-run = "agentgate"
 
