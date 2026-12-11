@@ -1,5 +1,29 @@
 # Changelog — AgentGate
 
+## 0.3.46 — 2026-12-11
+
+### Linux binary: static musl (no glibc requirement)
+- The Linux x86_64 release asset is now a fully static musl (static-pie)
+  binary: it runs on old-glibc hosts such as Debian 11 / Proxmox VE 7
+  (`GLIBC_2.34 not found` on those hosts is fixed). CI verifies the artifact
+  has no `PT_INTERP` segment and smoke-runs it. Linux ARM64 remains a
+  dynamic glibc build (≤ 2.35, i.e. Debian 12+) for now.
+
+### `agentgate init` and config defaults aligned with the current deployment
+- `agentgate init` template refreshed: token-saver limits 64/256 in both
+  `[limits]` and `[bridge.limits]` with `priority_tool_prefixes`, bridge MCP
+  passthrough enabled (`passthrough_host_mcp`, `emit_unregistered_tools`,
+  `allow_client_mcp`, `reroute_free_models`), request timeout 300s, a
+  `[cluster]` skeleton (standalone default with commented node/master
+  examples), documented `[quota]` defaults (600s cooldown), and the current
+  opencode free-model seed list (`flint-40b-free` removed).
+- Code defaults for `[limits]` aligned to 64/256 so configs without a
+  `[limits]` section no longer silently hide bridged client tools.
+- `init` now honors an explicit `--config` path (previously ignored) and
+  prints the path actually written; `serve`/`models`/`test`/`spike-bridge`
+  help text completed. `agentgate.example.toml` gained matching
+  `[bridge]`/`[limits]`/`[cluster]` sections.
+
 ## 0.3.45 — 2026-12-10
 
 ### Cluster (master/node)
