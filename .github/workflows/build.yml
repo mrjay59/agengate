@@ -123,10 +123,12 @@ jobs:
 
       - name: cargo build --release (Linux x86_64, static musl)
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          # No CARGO_TARGET_*_LINKER override: rustc's bundled self-contained
+          # musl linker (rust-lld) produces a static-pie binary by default.
+          # Forcing musl-gcc as final linker produced a dynamic musl binary
+          # (interpreter /lib/ld-musl-*.so.1) regardless of crt-static flags.
+          # musl-gcc is only needed to compile C deps (ring, bundled sqlite).
           CC_x86_64_unknown_linux_musl: musl-gcc
-          # musl-gcc does not default to static CRT; force it so the binary
-          # carries no libc version requirement at all (old-glibc hosts).
           RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=-static-pie"
         run: cargo build --release --target x86_64-unknown-linux-musl
 
