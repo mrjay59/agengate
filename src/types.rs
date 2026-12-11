@@ -102,6 +102,15 @@ pub struct ChatCompletionRequest {
     /// Internal: force a fresh CLI session (do not resume stored --session). Used on model reroute/quota failover.
     #[serde(skip)]
     pub agentgate_force_fresh_cli_session: bool,
+    /// Internal: this request arrived via the cluster master proxy
+    /// (`x-agentgate-forwarded` header). Quota/unavailable errors surface to
+    /// the master for cross-node retry instead of degrading locally.
+    #[serde(skip)]
+    pub agentgate_from_cluster: bool,
+    /// Internal: master final attempt (`x-agentgate-allow-failover` header):
+    /// local free-forever failover is allowed again.
+    #[serde(skip)]
+    pub agentgate_allow_local_failover: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

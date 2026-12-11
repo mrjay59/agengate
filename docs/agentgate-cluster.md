@@ -81,7 +81,8 @@ Auth (MVP): jika `join_token` / `node_auth_token` dikonfigurasi, endpoint cluste
 
 ## Failover
 
-- Jika proxy ke node gagal (error koneksi/5xx), master mencoba kandidat node lain (MVP: sampai 3 percobaan).
+- Jika proxy ke node gagal (error koneksi/5xx/429), master mencoba kandidat node lain (MVP: sampai 3 percobaan).
+- Quota/unavailable pada model: untuk request **non-streaming** yang diproxy master, node tidak langsung degrade ke `free-forever` — error quota dimunculkan ke master yang me-retry model yang sama di node lain; attempt terakhir master mengizinkan node degrade lokal ke free-forever (`x-agentgate-allow-failover`) sehingga jawaban tetap diberikan. Untuk **streaming**, failover internal ke free-forever tetap dipakai sebagai pengaman (stream SSE yang sudah ter-commit tidak bisa di-retry pindah node), tetapi reroute preemptive dilewati pada attempt cluster agar model yang diminta benar-benar dicoba di node itu dulu.
 - Jika target terpilih adalah master/self, request diproses lokal.
 - Node yang drained tidak dipilih.
 

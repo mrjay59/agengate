@@ -1,6 +1,29 @@
 # Changelog — AgentGate
 
-## Unreleased
+## 0.3.50 — 2026-12-11
+
+### Streaming: first-token timeout retry
+- When an opencode provider stream produces no event within the
+  first-token budget (90s first attempt / 120s retry for remote opencode;
+  configured budget unchanged for other providers), the stream is now
+  retried once on a fresh CLI session — switching to
+  `opencode/9router/free-forever` unless already there — instead of
+  ending the turn after one long silence. The hung CLI child is killed
+  via the existing closed-channel drop path. Previously this surfaced as
+  a terminal warning with no recovery attempt.
+
+### Cluster routing: quota errors surface to the master for cross-node retry
+- Non-streaming requests proxied by the master now surface
+  quota/unavailable errors instead of degrading locally to free-forever
+  on the first node; the master retries the same model on another node
+  and only its final attempt allows the node to degrade
+  (`x-agentgate-allow-failover`), preserving an answer.
+- Streaming requests keep the in-node failover as a safety net (a
+  committed SSE stream cannot be retried on another node) but skip the
+  preemptive reroute on cluster attempts so the requested model is
+  actually tried on that node first.
+
+## 0.3.49 — 2026-12-11
 
 ### Token saver: instruction protection + client-cleared results
 - The latest genuine user instruction inside the window is now protected

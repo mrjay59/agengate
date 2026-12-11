@@ -346,6 +346,12 @@ async fn chat_completions(
             request.session_id = Some(sid);
         }
     }
+    if headers.get("x-agentgate-forwarded").is_some() {
+        request.agentgate_from_cluster = true;
+    }
+    if headers.get("x-agentgate-allow-failover").is_some() {
+        request.agentgate_allow_local_failover = true;
+    }
     let response_session_id = request.session_id.clone();
     info!(
         "Request received: model={}, stream={:?}, messages={}, session_id={}",
@@ -386,6 +392,7 @@ async fn chat_completions(
             }).await;
         }
         let mut exclude: Vec<String> = Vec::new();
+        let mut first_tried: Option<crate::cluster::NodeRecord> = None;
         for _attempt in 0..3 {
             let Some(target) = registry.cluster.select_node_excluding(request.session_id.as_deref(), &exclude).await else { break; };
             let self_id = cfg.cluster.master.self_node_id.clone();
@@ -396,7 +403,8 @@ async fn chat_completions(
                 continue;
             }
             registry.cluster.mark_inflight(&target.id, 1).await;
-            let res = proxy_chat_to_node(&registry, &headers, &request, &target).await;
+            if first_tried.is_none() { first_tried = Some(target.clone()); }
+            let res = proxy_chat_to_node(&registry, &headers, &request, &target, false).await;
             registry.cluster.mark_inflight(&target.id, -1).await;
             match &res {
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
@@ -414,6 +422,21 @@ async fn chat_completions(
         }
         // If we got here, no worker node handled the request.
         if !cfg.cluster.master.can_execute {
+            // All eligible nodes surfaced errors (e.g. quota on the requested
+            // model, which each node now tries model-first before surfacing).
+            // One final attempt on the first tried node, allowed to degrade
+            // internally to free-forever, preserves an answer instead of a
+            // generic busy error.
+            if let Some(first) = &first_tried {
+                registry.cluster.mark_inflight(&first.id, 1).await;
+                let res = proxy_chat_to_node(&registry, &headers, &request, first, true).await;
+                registry.cluster.mark_inflight(&first.id, -1).await;
+                if let Ok(resp) = res {
+                    if resp.status().is_success() {
+                        return Ok(resp);
+                    }
+                }
+            }
             return Err(AppError::ProviderError(
                 "Semua node cluster sedang sibuk/tidak tersedia (master can_execute=false). Coba lagi nanti.".to_string(),
             ));
@@ -586,6 +609,7 @@ async fn chat_completions(
             }
         }
         let registry_clone = registry.clone();
+        let request_for_retry = request.clone();
         let (mut events, session_tool_names) = registry_clone
             .stream_run_events(&provider_id, request)
             .await;
@@ -604,9 +628,11 @@ async fn chat_completions(
         // Hold the concurrency slot for the whole stream, not just until the
         // SSE response headers are returned.
         let stream_quota_permit = quota_permit;
+        let attempt_model_seed = resolved_model.clone();
 
         tokio::spawn(async move {
             let _quota_permit = stream_quota_permit;
+            let mut attempt_model = attempt_model_seed;
             let mut usage_in = 0u64;
             let mut usage_out = 0u64;
             let mut usage_out_bytes = 0u64;
@@ -676,8 +702,9 @@ async fn chat_completions(
                 emit_event(&tx, &ctx, &mut writer, event, activity_via_reasoning).await;
             }
 
-            let ttft_start = Instant::now();
+            let mut ttft_start = Instant::now();
             let mut ttft_recorded = false;
+            let mut first_token_retries: u32 = 0;
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
             let mut last_heartbeat = Instant::now();
             let mut tool_calls_finished = false;
@@ -693,7 +720,22 @@ async fn chat_completions(
             //  - after the first event: max silence, default 120 s
             //    (`defaults.stream_idle_timeout_secs`, env AGENTGATE_STREAM_IDLE_TIMEOUT_SECS overrides)
             let first_token_timeout = registry_clone.first_token_timeout;
-            let mut first_token_timer = Box::pin(tokio::time::sleep(first_token_timeout));
+            // Opencode is remote: cap the first-token wait so a hung CLI
+            // spawn/upstream can retry on a fresh stream instead of burning
+            // the whole cold-load budget in silence. Other providers keep
+            // the configured budget untouched.
+            let first_deadline = |retries_done: u32| -> Duration {
+                if provider_id == "opencode" {
+                    if retries_done == 0 {
+                        first_token_timeout.min(Duration::from_secs(90))
+                    } else {
+                        first_token_timeout.min(Duration::from_secs(120))
+                    }
+                } else {
+                    first_token_timeout
+                }
+            };
+            let mut first_token_timer = Box::pin(tokio::time::sleep(first_deadline(0)));
             let idle_timeout = registry_clone.stream_idle_timeout;
             let mut last_provider_activity = Instant::now();
             let mut terminated_by_error = false;
@@ -775,10 +817,44 @@ async fn chat_completions(
                         }
                     }
                     _ = &mut first_token_timer, if !ttft_recorded => {
+                        // Retry once on a fresh provider stream before giving
+                        // up: silence this long is usually a hung CLI spawn or
+                        // upstream, and only early role/keep-alive bytes have
+                        // been sent so far. Dropping the receiver kills the
+                        // hung CLI child via the provider-side closed-channel
+                        // path.
+                        if let Some(retry_model) = first_token_retry_model(&provider_id, &attempt_model, first_token_retries) {
+                            first_token_retries += 1;
+                            tracing::warn!(
+                                event = "stream.first_token_retry",
+                                run_id = %stream_run_id,
+                                from_model = %attempt_model,
+                                to_model = %retry_model,
+                                attempt = first_token_retries,
+                                "first token timeout; retrying once on a fresh provider stream"
+                            );
+                            drop(events);
+                            let mut req_retry = request_for_retry.clone();
+                            req_retry.model = retry_model.clone();
+                            req_retry.agentgate_force_fresh_cli_session = true;
+                            let (new_events, _stn) = registry_clone.stream_run_events(&provider_id, req_retry).await;
+                            events = new_events;
+                            pipeline = ReasoningPipeline::new(&reasoning_cfg);
+                            coalescer = Coalescer::with_settings(CoalescerSettings {
+                                flush_ms: reasoning_cfg.flush_ms,
+                                flush_bytes: reasoning_cfg.flush_bytes,
+                            });
+                            for _ in pipeline.start() {}
+                            attempt_model = retry_model;
+                            ttft_start = Instant::now();
+                            last_provider_activity = Instant::now();
+                            first_token_timer = Box::pin(tokio::time::sleep(first_deadline(first_token_retries)));
+                            continue;
+                        }
                         // First token timeout fired before any event received
                         let error_msg = format!(
                             "provider '{}' did not produce first token within {} seconds",
-                            provider_id, first_token_timeout.as_secs()
+                            provider_id, ttft_start.elapsed().as_secs()
                         );
                         // Emit as normal content warning, NOT a top-level JSON "error"
                         // object — some clients (Aionrs) misparse that as
@@ -1909,6 +1985,20 @@ mod windows_path_warning_tests {
         assert_eq!(args, original);
         let _ = &mut args;
     }
+
+    #[test]
+    fn first_token_retry_matrix() {
+        assert_eq!(
+            super::first_token_retry_model("opencode", "opencode/iceman-free", 0).as_deref(),
+            Some("opencode/9router/free-forever")
+        );
+        assert_eq!(
+            super::first_token_retry_model("opencode", "opencode/9router/free-forever", 0).as_deref(),
+            Some("opencode/9router/free-forever")
+        );
+        assert_eq!(super::first_token_retry_model("opencode", "opencode/iceman-free", 1), None);
+        assert_eq!(super::first_token_retry_model("ollama", "llama3", 0), None);
+    }
 }
 
 
@@ -1916,6 +2006,23 @@ mod windows_path_warning_tests {
 
 
 
+
+/// Model to retry with after a first-token timeout on a streaming call, or
+/// None when no retry should happen (already retried, or a non-opencode
+/// provider whose configured cold-load budget is respected as-is). On retry
+/// the hung CLI stream is dropped (killing its child) and a fresh stream is
+/// started: free-forever unless already there, where a fresh spawn clears
+/// transient startup hangs.
+fn first_token_retry_model(provider_id: &str, attempt_model: &str, retries_done: u32) -> Option<String> {
+    if retries_done > 0 || provider_id != "opencode" {
+        return None;
+    }
+    if attempt_model.contains("free-forever") || attempt_model.contains("free_forever") {
+        Some(attempt_model.to_string())
+    } else {
+        Some("opencode/9router/free-forever".to_string())
+    }
+}
 
 fn cluster_auth_ok(headers: &HeaderMap, cfg: &crate::config::Config) -> bool {
     // If no tokens configured, allow (local/dev). In production set tokens.
@@ -2368,6 +2475,7 @@ async fn proxy_chat_to_node(
     headers: &HeaderMap,
     request: &ChatCompletionRequest,
     target: &crate::cluster::NodeRecord,
+    allow_local_failover: bool,
 ) -> Result<axum::response::Response, AppError> {
     let url = format!("{}/v1/chat/completions", target.url.trim_end_matches('/'));
     let is_stream = request.stream.unwrap_or(false);
@@ -2383,6 +2491,9 @@ async fn proxy_chat_to_node(
         .map_err(|e| AppError::ProviderError(format!("cluster proxy client error: {e}")))?;
 
     let mut rb = client.post(url).json(request).header("x-agentgate-forwarded", "1");
+    if allow_local_failover {
+        rb = rb.header("x-agentgate-allow-failover", "1");
+    }
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         rb = rb.header(axum::http::header::AUTHORIZATION, auth);
     }

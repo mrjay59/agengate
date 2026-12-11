@@ -152,6 +152,14 @@ fn is_opencode_quota_failover_candidate(provider_id: &str, model: &str) -> bool 
     is_opencode && !already_failover
 }
 
+/// Whether this request may degrade locally to 9router/free-forever on
+/// quota/unavailable errors. Cluster-proxied requests surface the error to
+/// the master instead (it retries the same model on another node), except
+/// on the master's final allow-failover attempt.
+fn quota_failover_allowed(req: &crate::types::ChatCompletionRequest) -> bool {
+    !req.agentgate_from_cluster || req.agentgate_allow_local_failover
+}
+
 fn record_quota_error_if_needed(e: &str, provider: &str, model: &str) {
     if is_quota_error(e) {
         crate::metrics::init_metrics().record_quota_error(provider, model);
@@ -1818,7 +1826,7 @@ impl ServiceRegistry {
                 .reroute_model_for_quota_with_session(&provider_id, &request.model, request.session_id.as_deref())
                 .await;
             let original_disabled = self.is_model_quota_disabled(&provider_id, &request.model).await;
-            if routed != request.model {
+            if routed != request.model && quota_failover_allowed(&request) {
                 if let Some(sid) = request.session_id.clone() {
                     crate::provider::clear_cli_session_for_chain(&sid).await;
                 }
@@ -1828,7 +1836,7 @@ impl ServiceRegistry {
                 tracing::info!(model = %model, original_model = %original_model, provider_id = %provider_id, "call_provider_native_with: rerouted model before call");
             }
             let final_disabled = self.is_model_quota_disabled(&provider_id, &request.model).await;
-            if final_disabled {
+            if final_disabled && quota_failover_allowed(&request) {
                 crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                 return Err(AppError::QuotaExceeded {
                     reason: format!(
@@ -1863,7 +1871,7 @@ impl ServiceRegistry {
                     continue;
                 }
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
-                    if is_unavailable_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) =>
+                    if is_unavailable_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) && quota_failover_allowed(&request) =>
                 {
                     quota_failover_attempts += 1;
                     let from_model = model.clone();
@@ -1900,7 +1908,7 @@ impl ServiceRegistry {
                     continue;
                 }
                 Ok(Ok(crate::provider::ProviderResponse::Error(ref e)))
-                    if is_quota_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) =>
+                    if is_quota_error(e) && quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(&provider_id, &model) && quota_failover_allowed(&request) =>
                 {
                     quota_failover_attempts += 1;
                     let from_model = model.clone();
@@ -2252,7 +2260,7 @@ impl ServiceRegistry {
             let routed = self
                 .reroute_model_for_quota_with_session(provider_id, &request.model, request.session_id.as_deref())
                 .await;
-            if routed != request.model {
+            if routed != request.model && quota_failover_allowed(&request) {
                 let sid = request.session_id.clone().unwrap_or_default();
                 if !sid.is_empty() {
                     crate::provider::clear_cli_session_for_chain(&sid).await;
@@ -2263,7 +2271,7 @@ impl ServiceRegistry {
             // FIX-QUOTA-NO-SPAWN: never spawn CLI for a model that is still
             // quota-disabled, or when pool exhausted to fallback.
             let final_disabled = self.is_model_quota_disabled(provider_id, &request.model).await;
-            if final_disabled {
+            if final_disabled && quota_failover_allowed(&request) {
                 drop(permit);
                 crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                 return Err(AppError::QuotaExceeded {
@@ -2408,7 +2416,7 @@ impl ServiceRegistry {
                 _ => None,
             };
             if let Some(qe) = quota_err {
-                if quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(provider_id, &model) {
+                if quota_failover_attempts < MAX_QUOTA_FAILOVERS && is_opencode_quota_failover_candidate(provider_id, &model) && quota_failover_allowed(&req_for_provider) {
                     quota_failover_attempts += 1;
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(provider_id, &from_model, "quota_exhausted").await;
@@ -3045,7 +3053,7 @@ impl ServiceRegistry {
                     let disabled = { quota_state_clone.read().await.is_disabled(&model_key, now) };
                     let ml = model.to_lowercase();
                     let is_free = ml.ends_with("-free") || ml == "free" || ml.contains("free-forever") || ml.contains("free_forever");
-                    if disabled || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever")) {
+                    if quota_failover_allowed(&req) && (disabled || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever"))) {
                         let reason = if disabled { "quota_disabled" } else { "free_policy" };
                         let (to, used_pool_fallback) = if disabled {
                             // Direct single failover to 9router/free-forever when model is disabled/quota-limited.
@@ -3693,6 +3701,16 @@ mod http_router_tests {
             registry.select_execution_mode("unknown/model", false).await,
             ExecutionMode::Cli
         );
+    }
+
+    #[test]
+    fn quota_failover_allowed_matrix() {
+        let mut req = crate::types::ChatCompletionRequest::default();
+        assert!(quota_failover_allowed(&req), "direct request degrades locally");
+        req.agentgate_from_cluster = true;
+        assert!(!quota_failover_allowed(&req), "cluster-proxied first attempt surfaces quota to master");
+        req.agentgate_allow_local_failover = true;
+        assert!(quota_failover_allowed(&req), "master final attempt may degrade locally");
     }
 
     #[tokio::test]
