@@ -4,9 +4,11 @@ use crate::types::Message;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use nix::unistd::getpgid;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock, oneshot, mpsc};
 use tokio::time::interval;
 use tracing::{debug, info, warn};
@@ -97,7 +99,7 @@ pub struct BridgeClient {
     pub host: String,
     pub port: u16,
     /// Bridge server reference for PR-S4 live resume (continuation registration).
-    bridge: Option<Arc<BridgeServer>>,
+    pub bridge: Option<Arc<BridgeServer>>,
 }
 
 impl std::fmt::Debug for BridgeClient {
@@ -433,6 +435,164 @@ impl BridgeServer {
         removed
     }
 
+    /// FIX-SWEEP-ORPHAN: Wire startup sweep that runs on serve startup.
+    /// Replaces no-op sweep_orphan_pids_on_startup. Uses tracked orphan_pids.
+    pub async fn sweep_orphan_cli_processes(&self) {
+        info!(event = "bridge.orphan_cli_sweep.start", "Starting orphan CLI process sweep");
+        let killed_count = self.scan_and_kill_orphan_cli_processes(false).await;
+        if killed_count > 0 {
+            info!(event = "bridge.orphan_cli_sweep.completed", killed = killed_count, "Completed orphan CLI process sweep");
+        } else {
+            info!(event = "bridge.orphan_cli_sweep.no_orphans", "No orphan CLI processes found");
+        }
+    }
+
+    pub async fn scan_and_kill_orphan_cli_processes(&self, dry_run: bool) -> usize {
+        let mut killed_count = 0;
+        let opencode_binaries = vec!["opencode".to_string(), "opencode.exe".to_string()];
+
+        #[cfg(target_os = "windows")]
+        {
+            // FIX-WINDOWS-ORPHAN: On Windows, reparented orphans keep their original
+            // ppid even after the parent dies (unlike Unix where ppid becomes 1).
+            // We detect orphans by checking if the process's parent still exists
+            // via wmic ParentProcessId cross-reference. If ppid != 1 is unreliable
+            // on Windows, we fall back to checking parent process existence.
+            let output = match tokio::process::Command::new("wmic")
+                .args(["process", "get", "ProcessId,ParentProcessId,CommandLine", "/format:csv"])
+                .output()
+                .await
+            {
+                Ok(o) => o,
+                Err(_) => return 0,
+            };
+            let stdout = String::from_utf8_lossy(&output.stdout);
+
+            // Build set of existing PIDs to check if a parent still exists
+            let all_pids: HashSet<u32> = stdout.lines().skip(1)
+                .filter_map(|l| l.split(',').nth(1).and_then(|s| s.trim().parse().ok()))
+                .collect();
+
+            for line in stdout.lines().skip(1) {
+                if line.trim().is_empty() { continue; }
+                let parts: Vec<&str> = line.split(',').collect();
+                if parts.len() < 4 { continue; }
+                let pid: u32 = parts[1].parse().unwrap_or(0);
+                let ppid: u32 = parts[2].parse().unwrap_or(0);
+                let cmd_line = parts[3..].join(",");
+
+                let is_opencode = opencode_binaries.iter().any(|b| cmd_line.contains(b));
+                if !is_opencode { continue; }
+
+                // FIX-SWEEP-DAEMON: Skip `opencode serve --service` standalone daemon.
+                if cmd_line.contains("serve --service") {
+                    debug!(event = "bridge.orphan_cli_sweep.skip_daemon", pid, cmd = %cmd_line, "Skipping opencode serve --service daemon");
+                    continue;
+                }
+
+                // On Windows, ppid may not be updated to 1 after parent death.
+                // Treat as orphan if parent PID is no longer in the process list,
+                // OR if ppid == 0 (invalid) as a fallback heuristic.
+                let parent_missing = !all_pids.contains(&ppid) || ppid == 0;
+                if !parent_missing { continue; }
+
+                if !dry_run {
+                    let _ = tokio::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .output()
+                        .await;
+                }
+                killed_count += 1;
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Collect active session workdirs for ownership check
+            let active_session_workdirs = {
+                let sessions = self.sessions.read().await;
+                sessions.keys().map(|s| {
+                    let data_dir = std::env::temp_dir().join("agentgate");
+                    data_dir.join("sessions").join(s).join("work").to_string_lossy().to_string()
+                }).collect::<HashSet<String>>()
+            };
+
+            let output = match tokio::process::Command::new("ps")
+                .args(["-eo", "pid,ppid,comm,args"])
+                .output()
+                .await
+            {
+                Ok(o) => o,
+                Err(_) => return 0,
+            };
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 4 { continue; }
+                let pid: u32 = parts[0].parse().unwrap_or(0);
+                let ppid: u32 = parts[1].parse().unwrap_or(0);
+                let comm = parts[2];
+                let args_str = parts[3..].join(" ");
+
+                let is_opencode = opencode_binaries.iter().any(|b| comm.contains(b));
+                if !is_opencode { continue; }
+
+                // FIX-SWEEP-DAEMON: Skip `opencode serve --service` standalone daemon
+                // (ppid=1 by design, started independently of agentgate).
+                if args_str.contains("serve --service") {
+                    debug!(event = "bridge.orphan_cli_sweep.skip_daemon", pid, comm, args = %args_str, "Skipping opencode serve --service daemon");
+                    continue;
+                }
+
+                let is_true_orphan = ppid == 1 || comm.ends_with("<defunct>");
+                if !is_true_orphan { continue; }
+
+                // Correlate with past agentgate session workdir via /proc/<pid>/cwd
+                let proc_cwd = std::fs::read_link(format!("/proc/{}/cwd", pid))
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()));
+                let is_previous_session = proc_cwd.as_ref().map_or(false, |cwd| {
+                    cwd.contains("/agentgate/sessions/") && !active_session_workdirs.contains(cwd)
+                });
+
+                if !is_previous_session {
+                    continue;
+                }
+
+                if !dry_run {
+                    let _ = tokio::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .output()
+                        .await;
+                }
+                killed_count += 1;
+            }
+        }
+        killed_count
+    }
+
+    /// Returns the process group ID for a given PID, or None if not found.
+    /// On Unix, this is getpgid(pid). On Windows, process groups are not directly
+    /// supported in the same way, so this always returns None.
+    fn process_group_id_for_pid(pid: u32) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            use nix::unistd::getpgid;
+            if let Ok(pgid) = getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))) {
+                Some(pgid.as_raw() as u32)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Process groups are not a direct concept on Windows like Unix.
+            // Returning None for cross-platform compatibility.
+            let _ = pid; // Suppress unused warning
+            None
+        }
+    }
+
     /// PR-S5: Sweep orphan CLI PIDs on startup.
     /// Scans tracked orphan PIDs (from previous crashed runs) and attempts
     /// best-effort kill. Always clears the tracking list after sweep.
@@ -444,18 +604,48 @@ impl BridgeServer {
             cleared
         };
         let count = pids.len();
+        
+        // Get current process group ID for guard (Unix-only)
+    #[cfg(unix)]
+    let current_pgid_opt: Option<u32> = nix::unistd::getpgid(None).ok().map(|p| p.as_raw() as u32);
+    #[cfg(not(unix))]
+    let current_pgid_opt: Option<u32> = None;
+
         for pid in &pids {
+            // FIX-SWEEP-GUARD: Never kill current process itself (Windows has
+            // no PGID, so PGID guard alone insufficient).
+            if *pid == std::process::id() {
+                debug!(event = "bridge.orphan_pid_sweep.skip_self", pid, "Skipping orphan PID == current process");
+                continue;
+            }
+
+            // Guard: don't kill processes in our own process group (Unix-only)
+            #[cfg(unix)]
+            {
+                if let Some(current_pgid) = current_pgid_opt {
+                    if let Some(target_pgid) = process_group_id_for_pid(*pid) {
+                        if target_pgid == current_pgid {
+                            debug!(event = "bridge.orphan_pid_sweep.skip_self_pgid", pid, "Skipping orphan PID in current process group");
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Use async kill to avoid blocking
             #[cfg(target_os = "windows")]
             {
-                let _ = std::process::Command::new("taskkill")
+                let _ = tokio::process::Command::new("taskkill")
                     .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .output();
+                    .output()
+                    .await;
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = std::process::Command::new("kill")
+                let _ = tokio::process::Command::new("kill")
                     .args(["-9", &pid.to_string()])
-                    .output();
+                    .output()
+                    .await;
             }
             debug!(event = "bridge.orphan_pid_sweep.killed", pid);
         }
@@ -2498,6 +2688,33 @@ impl Run {
         if let RunState::Running { started_at: _, step: _, current_tool } = &mut self.state {
             *current_tool = tool_name;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_orphan_cli_sweep_dry_run() {
+        let config = BridgeConfig::default();
+        let bridge = BridgeServer::new(config);
+        let killed = bridge.scan_and_kill_orphan_cli_processes(true).await;
+        println!("Sweep dry-run found {} potential orphans", killed);
+    }
+
+    #[tokio::test]
+    async fn test_orphan_pid_sweep_guard_self() {
+        let config = BridgeConfig::default();
+        let bridge = BridgeServer::new(config);
+        
+        let current_pid = std::process::id();
+        bridge.orphan_pids.lock().await.push(current_pid);
+        
+        bridge.sweep_orphan_pids_on_startup().await;
+        
+        let remaining = bridge.orphan_pids.lock().await.len();
+        assert_eq!(remaining, 0, "Orphan list should be cleared after sweep");
     }
 }
 

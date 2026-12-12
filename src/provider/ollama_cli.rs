@@ -188,6 +188,10 @@ impl CliProvider for OllamaCliProvider {
         let model = model.strip_prefix("ollama/").unwrap_or(model);
 
         let mut cmd = self.build_run_command(model, false);
+        // PR-S5: Ensure CLI process is in its own process group
+        // so kill(0) from child cannot kill parent agentgate.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn().context("Failed to spawn ollama run")?;
 
         // Send prompt to ollama via stdin (plain text, not JSON)
@@ -260,6 +264,10 @@ impl CliProvider for OllamaCliProvider {
         let model = model.strip_prefix("ollama/").unwrap_or(model);
 
         let mut cmd = self.build_run_command(model, true);
+        // PR-S5: Ensure CLI process is in its own process group
+        // so kill(0) from child cannot kill parent agentgate.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn().context("Failed to spawn ollama run (stream)")?;
 
         // Send prompt to ollama via stdin (plain text, not JSON)

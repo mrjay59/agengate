@@ -9,8 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
-use crate::bridge::{BridgeClient, BridgeServer};
-use crate::provider::bridge::BridgeConfig;
+use crate::bridge::BridgeClient;
 
 /// Default idle timeout for a client-spawned stdio shim. Must exceed the bridge
 /// `call_ttl_secs` (120s) and typical client thinking pauses between tool calls.

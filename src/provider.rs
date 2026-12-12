@@ -339,6 +339,10 @@ impl CliProvider for CliProviderImpl {
 
         let (mut cmd, stdin_prompt) = self.build_chat_command(model, &request, Some(&workdir))?;
         cmd.kill_on_drop(true);
+        // PR-S5: Ensure CLI process is in its own process group
+        // so kill(0) from child cannot kill parent agentgate.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn()?;
 
         // Write prompt to stdin if required, then close to signal EOF
@@ -473,6 +477,10 @@ impl CliProvider for CliProviderImpl {
 
         let (mut cmd, stdin_prompt) = self.build_chat_command(model, &request, Some(&workdir))?;
         cmd.kill_on_drop(true);
+        // PR-S5: Ensure CLI process is in its own process group
+        // so kill(0) from child cannot kill parent agentgate.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn()?;
 
         if let Some(prompt) = stdin_prompt {

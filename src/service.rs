@@ -10,12 +10,11 @@ use crate::reasoning::RunEvent;
 use crate::run::classify;
 use crate::run::RunRegistry;
 use crate::types::{AddProviderRequest, ChatCompletionRequest, ChatCompletionResponse, Model, ModelsResponse, ToolCall};
-use futures::future::join_all;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
-use tokio::sync::{RwLock, mpsc, Mutex, Semaphore};
+use tokio::sync::{RwLock, mpsc, Semaphore};
 use tracing::info;
 
 static GLOBAL_DONE_TIMEOUT_BLOCK: AtomicU64 = AtomicU64::new(0);

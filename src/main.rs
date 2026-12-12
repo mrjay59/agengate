@@ -299,6 +299,8 @@ async fn main() -> Result<()> {
             // /v1/models a cache hit instead of paying the full CLI scan cost.
             registry.pre_populate_cache(&config.provider).await;
             registry.bridge.sweep_orphan_session_dirs().await;
+            registry.bridge.sweep_orphan_pids_on_startup().await;
+            registry.bridge.sweep_orphan_cli_processes().await;
             registry.bridge.start_cleanup_task().await;
             let registry = Arc::new(registry);
             ServiceRegistry::start_quota_watcher(&registry);

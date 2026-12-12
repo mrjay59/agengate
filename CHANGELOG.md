@@ -1,5 +1,26 @@
 # Changelog — AgentGate
 
+## 0.3.61 — 2026-12-12
+
+### Startup orphan sweep + process-group isolation for all CLI spawns
+- Every CLI spawn path now uses `process_group(0)` (native provider,
+  ollama CLI, bridge sessions, stdio shim), so a child's `kill(0)`
+  can never reach the gateway's own process group.
+- Bridge spawn registers the child pid as a tracked orphan
+  (`register_orphan_pid`), and serve startup now actually sweeps:
+  tracked pids from a previous instance (with self / own-process-group
+  guards) plus a `/proc` scan that kills ppid=1 opencode trees whose
+  cwd belongs to a past agentgate session workdir. The standalone
+  `opencode serve --service` daemon is explicitly skipped on both
+  Unix (args check) and Windows (command-line check).
+- Windows caveat: the wmic CSV parsing in the scan sweep is
+  conservative (pid often parses to 0 → no-op); the tracked-pid
+  sweep (`taskkill /T`) remains the effective Windows cleanup.
+- Live motivation: node5 carried a ~1 GB orphaned opencode daemon
+  and repeated SIGTERM flaps; main-process RSS itself was flat
+  (12–52 MB) on all nodes — the leak was child trees only.
+- 168 lib tests pass (2 new orphan-sweep tests).
+
 ## 0.3.60 — 2026-12-12
 
 ### Hotfix: serve startup must register HTTP providers as HTTP

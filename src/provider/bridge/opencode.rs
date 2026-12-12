@@ -419,7 +419,14 @@ impl OpenCodeSession {
                 .kill_on_drop(true)
                 .spawn()
             {
-                Ok(child) => break child,
+                Ok(child) => {
+                    if let Some(pid) = child.id() {
+                        if let Some(bridge) = client.bridge.clone() {
+                            let _ = bridge.register_orphan_pid(pid).await;
+                        }
+                    }
+                    break child;
+                },
                 Err(e) => {
                     let raw = e.raw_os_error().unwrap_or(0);
                     let transient = raw == 11 /*EAGAIN*/ || raw == 1 /*EPERM*/
