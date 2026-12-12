@@ -589,9 +589,14 @@ async fn chat_completions(
             return Err(AppError::ProviderError(
                 "Semua node cluster sedang sibuk/tidak tersedia (master can_execute=false). Coba lagi nanti.".to_string(),
             ));
+        } else if !master_http_fallthrough {
+            // Legacy tail (can_execute=true masters): surface the last
+            // worker result. FIX-MASTER-HTTP-FAILOVER: in http mode we
+            // must instead fall through to local HTTP execution below —
+            // returning "all cluster nodes failed" here was the 0.3.57 bug.
+            if let Some(res) = final_res { return res; }
+            return Err(AppError::ProviderError("all cluster nodes failed".to_string()));
         }
-        if let Some(res) = final_res { return res; }
-        return Err(AppError::ProviderError("all cluster nodes failed".to_string()));
     }
 
     // Node/local execution admission limit (cluster max active sessions).

@@ -1,5 +1,14 @@
 # Changelog — AgentGate
 
+## 0.3.58 — 2026-12-12
+
+### Hotfix: master HTTP failover fell through to "all cluster nodes failed"
+- 0.3.57's `master_http_fallthrough` branch exited the cluster block
+  into the legacy tail, returning `502 all cluster nodes failed`
+  instead of executing the HTTP failover locally. The tail now only
+  runs when not falling through; live-verified on node-ai with a model
+  quota-disabled on every node.
+
 ## 0.3.57 — 2026-12-12
 
 ### Cluster failover: master executes HTTP 9router failover
