@@ -1,5 +1,14 @@
 # Changelog — AgentGate
 
+## 0.3.63 — 2026-12-12
+
+### Hotfix: missing `Self::` on unix-only pgid helper broke Linux/macOS builds
+- `process_group_id_for_pid` in `sweep_orphan_pids_on_startup` was
+  called unqualified inside a `#[cfg(unix)]` block (E0425 on
+  Linux/macOS CI; invisible to Windows check). Now `Self::`-qualified.
+  Verified with a local WSL `cargo check --all-targets` +
+  `cargo test --lib` before tagging.
+
 ## 0.3.62 — 2026-12-12
 
 ### Hotfix: Linux build broke on undeclared `nix` dependency

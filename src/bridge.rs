@@ -627,7 +627,7 @@ impl BridgeServer {
             #[cfg(unix)]
             {
                 if let Some(current_pgid) = current_pgid_opt {
-                    if let Some(target_pgid) = process_group_id_for_pid(*pid) {
+                    if let Some(target_pgid) = Self::process_group_id_for_pid(*pid) {
                         if target_pgid == current_pgid {
                             debug!(event = "bridge.orphan_pid_sweep.skip_self_pgid", pid, "Skipping orphan PID in current process group");
                             continue;
