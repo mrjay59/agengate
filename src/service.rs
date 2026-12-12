@@ -200,6 +200,86 @@ fn shrink_messages_for_context_retry(
     idxs.iter().map(|&i| msgs[i].clone()).collect()
 }
 
+/// FIX-P0-TOKEN-REDUCTION: apply the configured history window to
+/// structured messages forwarded to an HTTP upstream. Mirrors the
+/// render-time window in `provider::render_conversation`
+/// (snap back over orphan Tool results, extend to the latest genuine
+/// user instruction within a bounded cap) but keeps leading System
+/// messages verbatim. Previously HTTP paths (including master quota
+/// failover to 9router) forwarded the client's full history — hundreds
+/// of messages — on every turn.
+fn window_http_messages(
+    msgs: &[crate::types::ChatMessage],
+    max_history: usize,
+) -> Vec<crate::types::ChatMessage> {
+    use crate::types::MessageRole;
+    if max_history == 0 || msgs.len() <= max_history {
+        return msgs.to_vec();
+    }
+    let head_len = msgs
+        .iter()
+        .take_while(|m| matches!(m.role, MessageRole::System))
+        .count();
+    let tail = &msgs[head_len..];
+    if tail.len() <= max_history {
+        return msgs.to_vec();
+    }
+    let mut start = tail.len().saturating_sub(max_history);
+    while start > 0 && matches!(tail[start].role, MessageRole::Tool) {
+        start -= 1;
+    }
+    let extend_cap = max_history.saturating_mul(2).max(max_history + 8);
+    if let Some(rel) = tail[..start]
+        .iter()
+        .rposition(|m| {
+            matches!(m.role, MessageRole::User)
+                && crate::provider::is_genuine_user_instruction(m.content.as_deref())
+        })
+    {
+        if start - rel <= extend_cap {
+            start = rel;
+        }
+    }
+    let mut out: Vec<crate::types::ChatMessage> = msgs[..head_len].to_vec();
+    out.extend(tail[start..].iter().cloned());
+    out
+}
+
+/// FIX-P0-TOKEN-REDUCTION: cap forwarded tool definitions for HTTP
+/// upstreams, preserving priority-prefixed tools first (original order
+/// kept within each group). Returns (kept, dropped_count).
+fn cap_http_tools(
+    tools: Vec<crate::types::ToolDefinition>,
+    cap: usize,
+    priority_prefixes: &[String],
+) -> (Vec<crate::types::ToolDefinition>, usize) {
+    if cap == 0 || tools.len() <= cap {
+        return (tools, 0);
+    }
+    let prefixes: Vec<String> = priority_prefixes
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let is_priority = |t: &crate::types::ToolDefinition| {
+        let name = t.function.name.to_ascii_lowercase();
+        prefixes.iter().any(|p| name.starts_with(p.as_str()))
+    };
+    let mut priority: Vec<crate::types::ToolDefinition> = Vec::new();
+    let mut rest: Vec<crate::types::ToolDefinition> = Vec::new();
+    for t in tools {
+        if is_priority(&t) {
+            priority.push(t);
+        } else {
+            rest.push(t);
+        }
+    }
+    let dropped = priority.len() + rest.len() - cap.min(priority.len() + rest.len());
+    priority.extend(rest);
+    priority.truncate(cap);
+    (priority, dropped)
+}
+
 fn record_quota_error_if_needed(e: &str, provider: &str, model: &str) {
     if is_quota_error(e) {
         crate::metrics::init_metrics().record_quota_error(provider, model);
@@ -1382,6 +1462,50 @@ impl ServiceRegistry {
         }
     }
 
+    /// FIX-P0-TOKEN-REDUCTION: trim an HTTP-bound request to the
+    /// configured history window and tool cap before it leaves the
+    /// gateway. Applies to direct HTTP execution (stream and
+    /// non-stream), which includes the cluster master's HTTP quota
+    /// failover to 9router. CLI/bridge paths keep their existing
+    /// render-time windowing. Logs only when something was dropped.
+    fn apply_http_payload_window(
+        &self,
+        request: &mut crate::types::ChatCompletionRequest,
+        provider_id: &str,
+        model: &str,
+    ) {
+        let mut dropped_messages = 0usize;
+        let max_history = self.limits.max_history_messages;
+        if max_history > 0 && request.messages.len() > max_history {
+            let before = request.messages.len();
+            request.messages = window_http_messages(&request.messages, max_history);
+            dropped_messages = before.saturating_sub(request.messages.len());
+        }
+        let mut dropped_tools = 0usize;
+        let cap = self.limits.max_inject;
+        if cap > 0 {
+            if let Some(tools) = request.tools.take() {
+                let (kept, dropped) =
+                    cap_http_tools(tools, cap, &self.limits.priority_tool_prefixes);
+                dropped_tools = dropped;
+                request.tools = Some(kept);
+            }
+        }
+        if dropped_messages > 0 || dropped_tools > 0 {
+            tracing::info!(
+                event = "http.payload_windowed",
+                provider_id = %provider_id,
+                model = %model,
+                window = max_history,
+                tool_cap = cap,
+                dropped_messages,
+                dropped_tools,
+                kept_messages = request.messages.len(),
+                "trimmed HTTP-bound payload to configured window/tool cap"
+            );
+        }
+    }
+
     /// Whether a provider is registered **and** reported as available.
     ///
     /// Used to reject requests for dead providers (missing binary, broken
@@ -1925,6 +2049,7 @@ impl ServiceRegistry {
             == ExecutionMode::Http
         {
             if let Some(provider) = self.http_provider(&provider_id).await {
+                self.apply_http_payload_window(&mut request, &provider_id, &requested_model);
                 let upstream_model = self
                     .upstream_model_for(&requested_model)
                     .await
@@ -3109,6 +3234,8 @@ impl ServiceRegistry {
                     .strip_prefix(&prefix)
                     .unwrap_or(&request.model)
                     .to_string();
+                let model_for_log = request.model.clone();
+                self.apply_http_payload_window(&mut request, provider_id, &model_for_log);
                 let req = request.clone();
                 let sticky = req.session_id.clone();
                 tokio::spawn(async move {
@@ -4078,6 +4205,80 @@ mod http_router_tests {
             registry.select_execution_mode("9router/free-forever", true).await,
             ExecutionMode::Http
         );
+    }
+
+    #[test]
+    fn http_history_window_trims_and_snaps_tool_boundary() {
+        use crate::types::{ChatMessage, MessageRole};
+        fn msg(role: MessageRole, content: &str) -> ChatMessage {
+            ChatMessage {
+                role,
+                content: Some(content.to_string()),
+                ..Default::default()
+            }
+        }
+        // system + 20 rounds of user/assistant, window=4
+        let mut msgs = vec![msg(MessageRole::System, "sys")];
+        for i in 0..20 {
+            msgs.push(msg(MessageRole::User, &format!("q{i}")));
+            msgs.push(msg(MessageRole::Assistant, &format!("a{i}")));
+        }
+        let out = window_http_messages(&msgs, 4);
+        assert_eq!(out[0].role, MessageRole::System, "system head kept");
+        assert!(out.len() <= 1 + 4 + 8, "bounded by window+extend: {}", out.len());
+        assert_eq!(out.last().unwrap().content.as_deref(), Some("a19"));
+        // Never starts (after system head) on an orphan Tool result.
+        assert!(!matches!(out[1].role, MessageRole::Tool));
+
+        // Snap-back: tail starting on Tool extends to its Assistant call.
+        let mut msgs2 = vec![msg(MessageRole::System, "s")];
+        for i in 0..10 {
+            msgs2.push(msg(MessageRole::User, &format!("q{i}")));
+            msgs2.push(msg(MessageRole::Assistant, &format!("a{i}")));
+            msgs2.push(msg(MessageRole::Tool, &format!("t{i}")));
+        }
+        let out2 = window_http_messages(&msgs2, 4);
+        assert!(!matches!(out2[1].role, MessageRole::Tool), "must snap back off Tool");
+
+        // Disabled / no-op cases.
+        assert_eq!(window_http_messages(&msgs, 0).len(), msgs.len());
+        assert_eq!(window_http_messages(&msgs, 10_000).len(), msgs.len());
+    }
+
+    #[test]
+    fn http_tools_cap_preserves_priority_prefixes() {
+        use crate::types::{FunctionDefinition, ToolDefinition};
+        fn td(name: &str) -> ToolDefinition {
+            ToolDefinition {
+                r#type: "function".to_string(),
+                function: FunctionDefinition {
+                    name: name.to_string(),
+                    description: None,
+                    parameters: None,
+                },
+            }
+        }
+        let tools: Vec<ToolDefinition> = (0..10).map(|i| td(&format!("tool{i}"))).collect();
+        let mut tools = tools;
+        tools.push(td("team_send_message"));
+        tools.push(td("vps_run_command"));
+        let kept_names: Vec<String> = cap_http_tools(
+            tools,
+            4,
+            &["team_".to_string(), "vps_".to_string()],
+        )
+        .0
+        .iter()
+        .map(|t| t.function.name.clone())
+        .collect();
+        assert_eq!(kept_names.len(), 4);
+        assert!(kept_names.contains(&"team_send_message".to_string()));
+        assert!(kept_names.contains(&"vps_run_command".to_string()));
+        assert_eq!(kept_names[0], "team_send_message");
+        // No-op under cap.
+        let (kept, dropped) = cap_http_tools(vec![td("a")], 64, &[]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(dropped, 0);
     }
 
     #[tokio::test]

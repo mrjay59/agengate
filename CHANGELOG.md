@@ -1,5 +1,23 @@
 # Changelog — AgentGate
 
+## 0.3.64 — 2026-12-12
+
+### P0 token reduction: history window + tool cap on HTTP paths
+- HTTP execution (stream and non-stream, including the cluster
+  master's 9router quota failover) now applies the configured
+  `limits.max_history_messages` window (default 12) before the
+  request leaves the gateway, mirroring the CLI render-time
+  semantics: leading System messages kept, start snapped back over
+  orphan Tool results, extended to the latest genuine user
+  instruction within a bounded cap. Previously these paths forwarded
+  the client's full history (240+ messages / 400–670 KB observed).
+- HTTP-bound tool definitions are capped to `limits.max_inject`
+  (default 64) with `priority_tool_prefixes` tools kept first,
+  matching the bridge free-model precedent; drops are logged as
+  `http.payload_windowed`. CLI/bridge render paths are unchanged.
+- Verified on Windows and WSL-Linux (`cargo check --all-targets` +
+  `cargo test --lib`, 170 tests) before tagging.
+
 ## 0.3.63 — 2026-12-12
 
 ### Hotfix: missing `Self::` on unix-only pgid helper broke Linux/macOS builds

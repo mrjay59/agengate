@@ -1358,7 +1358,7 @@ fn build_path_history_block(paths: &[String]) -> Option<String> {
 /// A user-role message that carries a real instruction, as opposed to an
 /// AionUI compaction/continuation summary blob, which must never be pinned
 /// or treated as the current task.
-fn is_genuine_user_instruction(content: Option<&str>) -> bool {
+pub(crate) fn is_genuine_user_instruction(content: Option<&str>) -> bool {
     let c = match content {
         Some(c) => c.trim(),
         None => return false,
