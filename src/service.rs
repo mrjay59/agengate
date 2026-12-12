@@ -693,6 +693,25 @@ impl ServiceRegistry {
         st.is_disabled(&key, now)
     }
 
+    /// Snapshot of currently quota-disabled models (not yet expired).
+    /// Used by the cluster join/heartbeat loop to tell the master which
+    /// models are inactive on THIS node, so the master can route model
+    /// requests to nodes where the model is still active.
+    pub async fn quota_disabled_notices(&self) -> Vec<crate::cluster::ModelDisabledNotice> {
+        let now = Self::now_unix();
+        let st = self.quota_state.read().await;
+        st.disabled
+            .values()
+            .filter(|e| e.retry_after_unix > now)
+            .map(|e| crate::cluster::ModelDisabledNotice {
+                model: e.model.clone(),
+                reason: e.reason.clone(),
+                retry_after_unix: e.retry_after_unix,
+                origin_node_id: None,
+            })
+            .collect()
+    }
+
     /// Free-model candidates for the load balancer.
     ///
     /// Combines models discovered from the provider CLI with the gateway model

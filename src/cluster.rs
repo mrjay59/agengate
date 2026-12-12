@@ -54,6 +54,10 @@ pub struct JoinRequest {
     pub version: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    /// Per-node snapshot of models this node currently has quota-disabled.
+    /// `None` means "not reported" (master keeps whatever it already knew).
+    #[serde(default)]
+    pub disabled_models: Option<Vec<ModelDisabledNotice>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +67,52 @@ pub struct HeartbeatRequest {
     pub inflight: Option<u32>,
     #[serde(default)]
     pub healthy: Option<bool>,
+    /// Refreshed per-node disabled-model snapshot (see `JoinRequest`).
+    #[serde(default)]
+    pub disabled_models: Option<Vec<ModelDisabledNotice>>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Canonical key for comparing model ids across nodes/requests.
+/// Strips the gateway `agg/` namespace and lowercases so `agg/opencode/x`,
+/// `opencode/x` and `OPENCODE/X` all collapse to the same key.
+pub fn normalize_model_key(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    m.strip_prefix("agg/").unwrap_or(m.as_str()).to_string()
+}
+
+/// Whether a stored disabled-model key corresponds to the requested model.
+/// Tolerates a missing/extra provider prefix (`mimo-free` vs `opencode/mimo-free`).
+pub fn model_key_matches(disabled_key: &str, requested: &str) -> bool {
+    let d = normalize_model_key(disabled_key);
+    let q = normalize_model_key(requested);
+    if d == q {
+        return true;
+    }
+    d.ends_with(&format!("/{q}")) || q.ends_with(&format!("/{d}"))
+}
+
+fn disabled_map_from(list: Vec<ModelDisabledNotice>) -> HashMap<String, QuotaDisabledModel> {
+    let now = now_ms() / 1000;
+    let mut map = HashMap::new();
+    for n in list {
+        if n.retry_after_unix <= now {
+            continue; // already expired
+        }
+        let key = normalize_model_key(&n.model);
+        map.insert(key, QuotaDisabledModel {
+            model: n.model,
+            provider_id: "opencode".to_string(),
+            disabled_at_unix: now,
+            retry_after_unix: n.retry_after_unix,
+            reason: n.reason.clone(),
+            last_seen_quota_at: now,
+            recheck_count: 0,
+            source: n.reason,
+        });
+    }
+    map
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +229,16 @@ impl ClusterRegistry {
     pub async fn upsert_node(&self, req: JoinRequest) -> NodeRecord {
         let now = now_ms();
         let mut nodes = self.nodes.write().await;
-        let prev_disabled = nodes.get(&req.id).map(|n| n.disabled_models.clone()).unwrap_or_default();
+        let prev_disabled = nodes
+            .get(&req.id)
+            .map(|n| n.disabled_models.clone())
+            .unwrap_or_default();
+        // A node that reports its snapshot replaces master's view for that node;
+        // `None` (e.g. master-seeded config entries) keeps the previous state.
+        let disabled_models = match req.disabled_models.clone() {
+            Some(list) => disabled_map_from(list),
+            None => prev_disabled,
+        };
         let rec = NodeRecord {
             id: req.id.clone(),
             url: req.url,
@@ -193,7 +252,7 @@ impl ClusterRegistry {
             healthy: true,
             inflight: nodes.get(&req.id).map(|n| n.inflight).unwrap_or(0),
             drained: nodes.get(&req.id).map(|n| n.drained).unwrap_or(false),
-            disabled_models: prev_disabled,
+            disabled_models,
         };
         nodes.insert(req.id.clone(), rec.clone());
         rec
@@ -205,6 +264,10 @@ impl ClusterRegistry {
             n.last_seen_ms = now_ms();
             if let Some(inflight) = req.inflight { n.inflight = inflight; }
             if let Some(healthy) = req.healthy { n.healthy = healthy; } else { n.healthy = true; }
+            if let Some(version) = req.version { if !version.trim().is_empty() { n.version = Some(version); } }
+            if let Some(list) = req.disabled_models {
+                n.disabled_models = disabled_map_from(list);
+            }
             return true;
         }
         false
@@ -261,7 +324,9 @@ impl ClusterRegistry {
             .filter(|n| !exclude.iter().any(|x| x == &n.id))
             .filter(|n| {
                 if let Some(m) = model {
-                    !n.disabled_models.get(m).map_or(false, |dm| dm.retry_after_unix > now)
+                    !n.disabled_models
+                        .iter()
+                        .any(|(k, dm)| dm.retry_after_unix > now && model_key_matches(k, m))
                 } else {
                     true
                 }
@@ -304,11 +369,12 @@ impl ClusterRegistry {
         }
     }
 
-    /// Record a model-disabled notice. Returns true if it extends/creates the entry.
-    /// Also updates the origin node's `NodeRecord.disabled_models` so the master's
-    /// routing can avoid nodes where the model is known disabled.
+    /// Record a model-disabled notice. Returns true if it extends/creates the
+    /// cluster-wide entry. The origin node's `NodeRecord.disabled_models` is
+    /// always updated (even when another node already reported a longer
+    /// cooldown) so per-node routing stays accurate.
     pub async fn record_model_disabled(&self, notice: ModelDisabledNotice) -> bool {
-        let key = notice.model.trim().to_lowercase();
+        let key = normalize_model_key(&notice.model);
         let mut map = self.disabled_models.write().await;
         let changed = match map.get(&key) {
             Some(existing) => notice.retry_after_unix > existing.retry_after_unix,
@@ -316,24 +382,48 @@ impl ClusterRegistry {
         };
         if changed {
             map.insert(key.clone(), notice.clone());
-            // Also record on the origin node's NodeRecord so master routing skips it.
-            if let Some(origin_id) = notice.origin_node_id {
-                let mut nodes = self.nodes.write().await;
-                if let Some(n) = nodes.get_mut(&origin_id) {
-                    n.disabled_models.insert(key, QuotaDisabledModel {
-                        model: notice.model.clone(),
-                        provider_id: "opencode".to_string(),
-                        disabled_at_unix: now_ms() / 1000,
-                        retry_after_unix: notice.retry_after_unix,
-                        reason: notice.reason.clone(),
-                        last_seen_quota_at: now_ms() / 1000,
-                        recheck_count: 0,
-                        source: notice.reason.clone(),
-                    });
-                }
+        }
+        drop(map);
+        // Always attribute the disable to the node that reported it.
+        if let Some(origin_id) = notice.origin_node_id.clone() {
+            let mut nodes = self.nodes.write().await;
+            if let Some(n) = nodes.get_mut(&origin_id) {
+                let now = now_ms() / 1000;
+                let prev = n.disabled_models.get(&key).cloned();
+                n.disabled_models.insert(key, QuotaDisabledModel {
+                    model: notice.model.clone(),
+                    provider_id: "opencode".to_string(),
+                    disabled_at_unix: prev.as_ref().map(|p| p.disabled_at_unix).unwrap_or(now),
+                    retry_after_unix: notice.retry_after_unix,
+                    reason: notice.reason.clone(),
+                    last_seen_quota_at: now,
+                    recheck_count: prev.as_ref().map(|p| p.recheck_count).unwrap_or(0),
+                    source: notice.reason.clone(),
+                });
             }
         }
         changed
+    }
+
+    /// Full per-node disabled-model snapshot for a node (used by join loop).
+    pub async fn node_disabled_snapshot(&self, node_id: &str) -> Vec<ModelDisabledNotice> {
+        let now = now_ms() / 1000;
+        let nodes = self.nodes.read().await;
+        nodes
+            .get(node_id)
+            .map(|n| {
+                n.disabled_models
+                    .values()
+                    .filter(|dm| dm.retry_after_unix > now)
+                    .map(|dm| ModelDisabledNotice {
+                        model: dm.model.clone(),
+                        reason: dm.reason.clone(),
+                        retry_after_unix: dm.retry_after_unix,
+                        origin_node_id: Some(node_id.to_string()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn list_disabled_models(&self) -> Vec<ModelDisabledNotice> {
@@ -385,8 +475,8 @@ mod tests {
     #[tokio::test]
     async fn selects_least_inflight_weighted() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
         reg.mark_inflight("n1", 3).await;
         let picked = reg.select_node(None).await.unwrap();
         assert_eq!(picked.id, "n2");
@@ -395,8 +485,8 @@ mod tests {
     #[tokio::test]
     async fn drains_node_is_skipped() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
         reg.set_drained("n1", true).await;
         let picked = reg.select_node(None).await.unwrap();
         assert_eq!(picked.id, "n2");
@@ -405,8 +495,8 @@ mod tests {
     #[tokio::test]
     async fn node_with_disabled_model_is_skipped() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
 
         let now = crate::service::ServiceRegistry::now_unix();
         reg.record_model_disabled(ModelDisabledNotice {
@@ -424,10 +514,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_snapshot_updates_per_node_models() {
+        let reg = ClusterRegistry::new("master".into(), "master".into(), false);
+        let now = crate::service::ServiceRegistry::now_unix();
+        let snap = vec![ModelDisabledNotice {
+            model: "agg/opencode/mimo-free".into(),
+            reason: "quota_exhausted".into(),
+            retry_after_unix: now + 600,
+            origin_node_id: Some("n1".into()),
+        }];
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:Some(snap) }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+
+        // Key normalization: reported `agg/...` matches requested bare id.
+        let picked = reg.select_node_excluding(None, &[], Some("opencode/mimo-free")).await.unwrap();
+        assert_eq!(picked.id, "n2");
+        // Different model still routes to n1 (model-level, not node-level).
+        let picked = reg.select_node_excluding(None, &[], Some("opencode/other-free")).await.unwrap();
+        assert_eq!(picked.id, "n1");
+    }
+
+    #[tokio::test]
+    async fn shorter_cooldown_still_marks_origin_node() {
+        let reg = ClusterRegistry::new("master".into(), "master".into(), false);
+        let now = crate::service::ServiceRegistry::now_unix();
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.record_model_disabled(ModelDisabledNotice { model:"m1".into(), reason:"quota".into(), retry_after_unix: now + 7200, origin_node_id: Some("n1".into()) }).await;
+        // Global entry already has the longer cooldown; this must still be
+        // attributed to n2 so routing skips it too.
+        let changed = reg.record_model_disabled(ModelDisabledNotice { model:"m1".into(), reason:"quota".into(), retry_after_unix: now + 600, origin_node_id: Some("n2".into()) }).await;
+        assert!(!changed);
+        assert!(reg.select_node_excluding(None, &[], Some("m1")).await.is_none());
+    }
+
+    #[test]
+    fn model_key_matching_tolerates_prefixes() {
+        assert!(model_key_matches("agg/opencode/x", "opencode/x"));
+        assert!(model_key_matches("mimo-free", "opencode/mimo-free"));
+        assert!(model_key_matches("OPENCODE/MIMO-FREE", "opencode/mimo-free"));
+        assert!(!model_key_matches("opencode/y", "opencode/x"));
+    }
+
+    #[tokio::test]
     async fn sticky_session_prefers_same_node() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), true);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()) }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
         let first = reg.select_node(Some("sess1")).await.unwrap();
         reg.mark_inflight(&first.id, 1).await;
         let second = reg.select_node(Some("sess1")).await.unwrap();
@@ -669,7 +802,11 @@ pub async fn perform_binary_rollback() -> Result<BinaryUpdateOutcome, String> {
     stage_and_swap(&bytes, &backup_version).await
 }
 
-pub async fn node_join_loop(cfg: crate::config::Config, registry: Arc<ClusterRegistry>) {
+pub async fn node_join_loop(
+    cfg: crate::config::Config,
+    registry: Arc<ClusterRegistry>,
+    service: Arc<crate::service::ServiceRegistry>,
+) {
     let master = match cfg.cluster.master_url.clone() { Some(v) if !v.trim().is_empty() => v, _ => {
         tracing::warn!("cluster mode=node but cluster.master_url is empty; join loop disabled");
         return;
@@ -677,7 +814,22 @@ pub async fn node_join_loop(cfg: crate::config::Config, registry: Arc<ClusterReg
     let join_token = cfg.cluster.join_token.clone().unwrap_or_default();
     let node_id = cfg.cluster.node_id.clone();
     let node_url = cfg.cluster.node_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.server.port));
+    let version = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::new();
+
+    // Local quota state -> per-node snapshot the master uses for routing.
+    async fn snapshot(service: &crate::service::ServiceRegistry, node_id: &str) -> Vec<ModelDisabledNotice> {
+        service
+            .quota_disabled_notices()
+            .await
+            .into_iter()
+            .map(|mut n| {
+                n.origin_node_id = Some(node_id.to_string());
+                n
+            })
+            .collect()
+    }
+
     loop {
         let req = JoinRequest {
             id: node_id.clone(),
@@ -686,8 +838,9 @@ pub async fn node_join_loop(cfg: crate::config::Config, registry: Arc<ClusterReg
             max_inflight: cfg.cluster.max_active_sessions.max(1),
             tags: vec!["node".into()],
             can_execute: true,
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(version.clone()),
             mode: Some("node".into()),
+            disabled_models: Some(snapshot(&service, &node_id).await),
         };
         let mut rb = client.post(format!("{}/internal/cluster/join", master.trim_end_matches('/'))).json(&req);
         if !join_token.is_empty() { rb = rb.bearer_auth(&join_token); }
@@ -697,7 +850,13 @@ pub async fn node_join_loop(cfg: crate::config::Config, registry: Arc<ClusterReg
                 // heartbeat loop
                 loop {
                     tokio::time::sleep(Duration::from_secs(10)).await;
-                    let hb = HeartbeatRequest { id: node_id.clone(), inflight: Some(registry.local_inflight()), healthy: Some(true) };
+                    let hb = HeartbeatRequest {
+                        id: node_id.clone(),
+                        inflight: Some(registry.local_inflight()),
+                        healthy: Some(true),
+                        disabled_models: Some(snapshot(&service, &node_id).await),
+                        version: Some(version.clone()),
+                    };
                     let mut hb_rb = client.post(format!("{}/internal/cluster/heartbeat", master.trim_end_matches('/'))).json(&hb);
                     if !join_token.is_empty() { hb_rb = hb_rb.bearer_auth(&join_token); }
                     match hb_rb.send().await {

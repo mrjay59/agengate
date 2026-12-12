@@ -257,6 +257,7 @@ async fn main() -> Result<()> {
                     can_execute: true,
                     version: None,
                     mode: Some("node".into()),
+                    disabled_models: None,
                 }).await;
             }
             for provider_cfg in &config.provider {
@@ -300,6 +301,7 @@ async fn main() -> Result<()> {
                 tokio::spawn(async move { warm.warm_model_cache().await });
             }
             let cluster_for_join = registry.cluster.clone();
+            let service_for_join = registry.clone();
             let app = api().with_state(registry);
             // Wire CORS if enabled in config
             let app = if config.server.cors {
@@ -365,8 +367,9 @@ async fn main() -> Result<()> {
             if cluster_mode == "node" {
                 let cfg_for_join = config.clone();
                 let cluster_registry = cluster_for_join.clone();
+                let service_registry = service_for_join.clone();
                 tokio::spawn(async move {
-                    agentgate::cluster::node_join_loop(cfg_for_join, cluster_registry).await;
+                    agentgate::cluster::node_join_loop(cfg_for_join, cluster_registry, service_registry).await;
                 });
             }
             tracing::info!("Starting server on {}", bind_addr);

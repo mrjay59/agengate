@@ -363,6 +363,13 @@ async fn chat_completions(
 
     // Cluster master routing (MVP): forward to selected node unless this is local/self or already forwarded.
     if registry.cluster.mode_string().await == "master" && !headers.get("x-agentgate-forwarded").is_some() {
+        // Canonicalize the requested model before routing so it matches the
+        // per-node disabled-model keys reported by workers.
+        let resolved_for_routing = registry.resolve_model_alias(&request.model);
+        if resolved_for_routing != request.model {
+            info!("Model alias resolved before cluster routing: {} -> {}", request.model, resolved_for_routing);
+            request.model = resolved_for_routing;
+        }
         let cfg = registry.config.read().await.clone();
         // Ensure local self node exists in registry when master can execute.
         if cfg.cluster.master.can_execute {
@@ -376,6 +383,7 @@ async fn chat_completions(
                 can_execute: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 mode: Some("master".into()),
+                disabled_models: None,
             }).await;
         }
         // Also register configured seed nodes (idempotent).
@@ -389,6 +397,7 @@ async fn chat_completions(
                 can_execute: true,
                 version: None,
                 mode: Some("node".into()),
+                disabled_models: None,
             }).await;
         }
         let mut exclude: Vec<String> = Vec::new();
@@ -2187,35 +2196,15 @@ async fn cluster_model_disabled(
     if !cluster_auth_ok(&headers, &cfg) {
         return Err(AppError::ProviderError("unauthorized".to_string()));
     }
-    let my_id = cfg.cluster.node_id.clone();
     let mode = cfg.cluster.mode.clone();
     let origin = req.origin_node_id.clone();
     let changed = registry.cluster.record_model_disabled(req.clone()).await;
-    if origin.as_deref() != Some(my_id.as_str()) {
-        registry.apply_remote_model_disabled(&req.model, &req.reason, req.retry_after_unix).await;
-    }
-    if mode == "master" {
-        let nodes = registry.cluster.list_nodes().await;
-        let token = cfg.cluster.node_auth_token.clone().or_else(|| cfg.cluster.join_token.clone());
-        let notice = req.clone();
-        tokio::spawn(async move {
-            let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build() {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            for n in nodes {
-                if Some(n.id.as_str()) == notice.origin_node_id.as_deref() {
-                    continue;
-                }
-                let mut rb = client
-                    .post(format!("{}/internal/cluster/model-disabled", n.url.trim_end_matches('/')))
-                    .json(&notice);
-                if let Some(t) = &token { rb = rb.bearer_auth(t); }
-                let _ = rb.send().await;
-            }
-        });
-    }
-    info!(event="cluster.model_disabled", model=%req.model, reason=%req.reason, origin=?origin, changed=changed, mode=%mode, "model-disabled notice processed");
+    // Per-node model state: a quota/no-route failure only affects the node
+    // that hit it. The master records it on that node's record (so routing
+    // can steer the model to nodes where it is still active) instead of
+    // broadcasting the disable to every node. Each node disables the model
+    // locally when it hits the error itself.
+    info!(event="cluster.model_disabled", model=%req.model, reason=%req.reason, origin=?origin, changed=changed, mode=%mode, "model-disabled notice recorded for node");
     Ok(Json(serde_json::json!({"ok": true, "changed": changed})))
 }
 

@@ -1,5 +1,25 @@
 # Changelog — AgentGate
 
+## 0.3.55 — 2026-12-11
+
+### Cluster routing: per-node model state (master-managed rotation)
+- Every node now reports its currently quota-disabled models on
+  `join` and on each `heartbeat`, so the master keeps an accurate
+  per-node view (`GET /internal/cluster/nodes` →
+  `nodes[].disabled_models`) and routes the requested model to a node
+  where it is still active.
+- The master no longer broadcasts a disable to every node. A quota or
+  no-route failure only marks the model disabled on the node that hit
+  it; other nodes keep serving the model while it is active there.
+- Model keys are normalized (strip `agg/`, lowercase, tolerate missing
+  provider prefix) on both the report and the routing side, fixing
+  misses when clients send `agg/opencode/...` but workers report the
+  bare id (or vice versa).
+- Per-node state is updated even when another node already reported a
+  longer cooldown, so a second node's failure is never lost.
+- If no node still has the original model, the master retries
+  `opencode/9router/free-forever` on a healthy node.
+
 ## 0.3.53 — 2026-12-11
 
 ### Cluster routing: master-managed model rotation and failover

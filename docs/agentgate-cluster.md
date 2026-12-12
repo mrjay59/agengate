@@ -103,18 +103,27 @@ Auth (MVP): jika `join_token` / `node_auth_token` dikonfigurasi, endpoint cluste
   master menganggapnya gagal-sibuk dan failover ke node lain.
 - Bila semua node penuh dan master `can_execute=false`, request ditolak.
 
-## Propagasi model disabled
+## State model disabled per node
 
 - Saat sebuah node men-disable model (quota habis, model
   unavailable/no-route, atau deprecated), node mengirim
-  `POST /internal/cluster/model-disabled` ke master.
-- Master mencatatnya (terlihat di `GET /internal/cluster/status` →
-  `disabled_models`) dan broadcast ke node lain (node asal dilewati).
-- Node penerima menerapkan disable itu ke quota state persistennya
-  sehingga model tersebut tidak dipilih lagi di node mana pun.
-  Cooldown quota saat ini 600 detik; deprecated/no-route tetap
-  didisable lebih lama. Re-enable manual:
-  `agentgate --config <cfg> modelfree enable`.
+  `POST /internal/cluster/model-disabled` ke master **dan**
+  melaporkan snapshot model yang sedang disabled pada setiap
+  `join`/`heartbeat` (interval 10 detik). Dengan begitu master tetap
+  punya data per node walau master baru restart.
+- Master mencatat disable itu pada record node asal saja
+  (`GET /internal/cluster/nodes` → `nodes[].disabled_models`) dan
+  **tidak** mem-broadcast ke node lain. Node lain tetap melayani model
+  tersebut selama model masih aktif di sana.
+- Saat merutekan permintaan, master memilih node yang sehat dan model
+  yang diminta **tidak** ada di `disabled_models` node tersebut. Kunci
+  model dinormalisasi (prefix `agg/` dibuang, huruf kecil) agar cocok
+  dengan id yang dikirim worker.
+- Bila tidak ada node yang masih punya model asli, master langsung
+  mencoba `opencode/9router/free-forever` pada node sehat mana pun.
+- Cooldown quota 600 detik; deprecated/no-route didisable sampai hari
+  UTC berikutnya. Re-enable manual:
+  `agentgate --config <cfg> modelfree enable` (per node).
 
 ## Update binary via master (tanpa SSH)
 
@@ -161,9 +170,9 @@ Limitasi:
 - Retry/failover belum mencakup semua skenario mid-stream.
 - Session state tetap lokal di node (butuh sticky routing).
 - Belum ada auto-provision/deploy node.
-- Registry `disabled_models` di master bersifat in-memory (hilang saat
-  master restart); perlindungan tetap berlaku karena quota state worker
-  persisten di disk.
+- Registry `disabled_models` di master bersifat in-memory, tetapi node
+  melaporkan ulang snapshot model disabled pada setiap join/heartbeat,
+  jadi state per node pulih dengan sendirinya setelah master restart.
 
 ## Bukti uji singkat
 
