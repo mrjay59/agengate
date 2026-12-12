@@ -87,6 +87,41 @@ Auth (MVP): jika `join_token` / `node_auth_token` dikonfigurasi, endpoint cluste
 - Jika target terpilih adalah master/self, request diproses lokal.
 - Node yang drained tidak dipilih.
 
+### Failover HTTP di master (`quota_failover_mode = "http"`)
+
+- Worker hanya melayani model yang sehat di node-nya dan **tidak pernah**
+  degrade lokal untuk request hasil forward master.
+- Bila semua node yang dicoba membalas quota/no-route untuk model asli,
+  master mengeksekusi failover **sendiri via HTTP** ke 9router
+  (OpenAI-compatible, tanpa spawn CLI), sekali jalan — bukan loop pool model.
+- Provider HTTP dikonfigurasi lewat `agentgate.toml`:
+
+  ```toml
+  [[provider]]
+  id = "9router"
+  type = "http_openai_compatible"
+  mode = "http"
+  base_url = "http://127.0.0.1:20128/v1"   # lokal (Docker 9router) atau publik
+  auth_type = "bearer"
+  api_key_env = "NINEROUTER_API_KEY"       # systemd EnvironmentFile mode 600
+  enabled = true
+  bridge = false
+  models = ["9router/free-forever"]        # upstream: "free-forever"
+
+  [cluster.master]
+  quota_failover_mode = "http"
+  quota_failover_provider = "9router"
+  quota_failover_model = "9router/free-forever"
+  ```
+
+- Fallback konfigurasi: bila provider di atas belum terdaftar/aktif, master
+  membaca `provider.9router` (`baseURL` + `apiKey`, daftar `models`) dari
+  `~/.config/opencode/opencode.json` (`$OPENCODE_CONFIG` didahulukan bila ada).
+- Mode default (`""`/`"node"`) = perilaku lama: free-forever di worker lalu
+  satu attempt terakhir dengan `x-agentgate-allow-failover`. Bila mode
+  `"http"` diminta tetapi tidak ada provider HTTP yang tersedia, master
+  jatuh kembali ke perilaku lama dengan log `cluster.master_http_failover.unavailable`.
+
 ## `tailscale_only`
 
 - Jika `cluster.tailscale_only=true`, URL node untuk join/target proxy harus loopback atau tailnet (`100.*` / `*.ts.net`).
@@ -120,7 +155,9 @@ Auth (MVP): jika `join_token` / `node_auth_token` dikonfigurasi, endpoint cluste
   model dinormalisasi (prefix `agg/` dibuang, huruf kecil) agar cocok
   dengan id yang dikirim worker.
 - Bila tidak ada node yang masih punya model asli, master langsung
-  mencoba `opencode/9router/free-forever` pada node sehat mana pun.
+  mencoba `opencode/9router/free-forever` pada node sehat mana pun —
+  atau, bila `cluster.master.quota_failover_mode = "http"`, mengeksekusi
+  failover HTTP ke 9router di master sendiri (lihat sub-bab di atas).
 - Cooldown quota 600 detik; deprecated/no-route didisable sampai hari
   UTC berikutnya. Re-enable manual:
   `agentgate --config <cfg> modelfree enable` (per node).

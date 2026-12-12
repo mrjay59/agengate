@@ -1,5 +1,30 @@
 # Changelog — AgentGate
 
+## 0.3.57 — 2026-12-12
+
+### Cluster failover: master executes HTTP 9router failover
+- New `[cluster.master] quota_failover_mode = "http"`: workers only ever
+  serve models that are healthy on their node. When every tried node
+  surfaces quota/no-route for the original model, the master executes
+  the failover itself over HTTP against an OpenAI-compatible 9router
+  provider — once, no pool looping, no CLI degrade on a worker.
+- `quota_failover_provider` / `quota_failover_model` select the target
+  (default `9router` / `9router/free-forever`; upstream model is the
+  part after the provider prefix).
+- The HTTP provider is configured via `agentgate.toml`
+  (`[[provider]] type = "http_openai_compatible"`, key from
+  `api_key_env`); when not registered, the master lazily registers the
+  same provider from `opencode.json` (`provider.9router` baseURL +
+  apiKey). If neither exists it logs
+  `cluster.master_http_failover.unavailable` and falls back to the
+  legacy worker degrade.
+- Explicitly pinned HTTP providers now keep their model id verbatim in
+  the local execution path (legacy alias table no longer remaps
+  `9router/free-forever` back to the CLI opencode provider).
+- Default mode (`""`/`"node"`) is unchanged legacy behaviour.
+- 165 lib tests pass (4 new: config parse, opencode.json provider
+  parse, 9router HTTP resolution/upstream stripping, failover plan).
+
 ## 0.3.56 — 2026-12-12
 
 ### Session-id matching (choice A) + process-group kill guard

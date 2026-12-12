@@ -1151,6 +1151,137 @@ impl ServiceRegistry {
             .map(|entry| entry.provider.clone())
     }
 
+    /// Whether an HTTP (non-CLI) provider with this id is registered.
+    pub async fn is_http_provider(&self, provider_id: &str) -> bool {
+        self.http_providers.read().await.contains_key(provider_id)
+    }
+
+    /// FIX-MASTER-HTTP-FAILOVER: parse an `opencode.json` provider entry
+    /// (`provider.<id>.options.baseURL/apiKey`, `provider.<id>.models`)
+    /// into an HTTP `ProviderConfig`. Gateway model ids are prefixed with
+    /// the provider id (`free-forever` → `9router/free-forever`) so the
+    /// existing upstream stripping sends the bare upstream model id.
+    fn opencode_json_http_provider(content: &str, provider_id: &str) -> Option<ProviderConfig> {
+        let root: serde_json::Value = serde_json::from_str(content).ok()?;
+        let entry = root.get("provider")?.get(provider_id)?;
+        let options = entry.get("options")?;
+        let base_url = options.get("baseURL")?.as_str()?.trim().to_string();
+        if base_url.is_empty() {
+            return None;
+        }
+        let api_key = options
+            .get("apiKey")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut models: Vec<String> = Vec::new();
+        if let Some(map) = entry.get("models").and_then(|v| v.as_object()) {
+            for key in map.keys() {
+                if key.starts_with(&format!("{provider_id}/")) {
+                    models.push(key.clone());
+                } else {
+                    models.push(format!("{provider_id}/{key}"));
+                }
+            }
+        }
+        if models.is_empty() {
+            models.push(format!("{provider_id}/free-forever"));
+        }
+        Some(ProviderConfig {
+            id: provider_id.to_string(),
+            enabled: true,
+            provider_type: crate::provider::mappings::HTTP_PROVIDER_TYPE.to_string(),
+            mode: "http".to_string(),
+            adapter: crate::provider::mappings::OPENAI_COMPATIBLE_ADAPTER.to_string(),
+            base_url: Some(base_url),
+            chat_completions_path: "/chat/completions".to_string(),
+            models_path: "/models".to_string(),
+            auth_type: "bearer".to_string(),
+            api_key,
+            mapping_status: "verified".to_string(),
+            bridge: false,
+            models,
+            forward_tools: true,
+            forward_tool_choice: true,
+            forward_response_format: true,
+            forward_stream: true,
+            timeout_secs: 120,
+            ..Default::default()
+        })
+    }
+
+    /// Candidate `opencode.json` locations, in priority order.
+    fn opencode_json_candidates() -> Vec<std::path::PathBuf> {
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(p) = std::env::var("OPENCODE_CONFIG") {
+            if !p.trim().is_empty() {
+                out.push(std::path::PathBuf::from(p));
+            }
+        }
+        if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+            if !x.trim().is_empty() {
+                out.push(std::path::PathBuf::from(x).join("opencode").join("opencode.json"));
+            }
+        }
+        if let Ok(h) = std::env::var("HOME") {
+            if !h.trim().is_empty() {
+                out.push(std::path::PathBuf::from(h).join(".config").join("opencode").join("opencode.json"));
+            }
+        }
+        if let Ok(u) = std::env::var("USERPROFILE") {
+            if !u.trim().is_empty() {
+                out.push(std::path::PathBuf::from(u).join(".config").join("opencode").join("opencode.json"));
+            }
+        }
+        out.push(std::path::PathBuf::from("opencode.json"));
+        out
+    }
+
+    /// FIX-MASTER-HTTP-FAILOVER: resolve (and if needed lazily register)
+    /// the HTTP provider the cluster master must use for quota failover.
+    /// Resolution order: explicit preference → `"9router"` already
+    /// registered from `agentgate.toml` → same ids read from
+    /// `opencode.json`. Returns the provider id, or `None` when no HTTP
+    /// failover target exists (caller falls back to legacy worker degrade).
+    pub async fn ensure_master_http_failover_provider(
+        &self,
+        preferred: Option<&str>,
+    ) -> Option<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(p) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+            candidates.push(p.to_string());
+        }
+        if !candidates.iter().any(|c| c == "9router") {
+            candidates.push("9router".to_string());
+        }
+        for id in &candidates {
+            if self.is_http_provider(id).await {
+                return Some(id.clone());
+            }
+        }
+        for path in Self::opencode_json_candidates() {
+            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            for id in &candidates {
+                if let Some(cfg) = Self::opencode_json_http_provider(&content, id) {
+                    if self.register_http_provider(&cfg).await {
+                        tracing::info!(
+                            event = "cluster.master_http_failover.from_opencode_json",
+                            provider_id = %id,
+                            path = %path.display(),
+                            "registered HTTP failover provider from opencode.json"
+                        );
+                        return Some(id.clone());
+                    }
+                }
+            }
+        }
+        tracing::warn!(
+            event = "cluster.master_http_failover.unavailable",
+            "no HTTP failover provider configured (agentgate.toml [[provider]] http) nor found in opencode.json; master will use legacy worker degrade"
+        );
+        None
+    }
+
     /// Resolve a combo from the admin gateway catalog (`/admin/combos`) first,
     /// then from the in-process registry used by tests/programmatic callers.
     pub async fn combo_for_model(&self, id: &str) -> Option<ComboModel> {
@@ -3813,6 +3944,79 @@ mod http_router_tests {
         assert!(
             models.data.iter().any(|m| m.id == gateway_id && m.provider == "nvidia"),
             "HTTP models must be published in /v1/models"
+        );
+    }
+
+    #[test]
+    fn opencode_json_9router_entry_parses_to_http_provider() {
+        // Shape of ~/.config/opencode/opencode.json on the master node.
+        let content = r#"{
+            "provider": {
+                "9router": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": {
+                        "baseURL": "http://127.0.0.1:20128/v1",
+                        "apiKey": "sk-test-key"
+                    },
+                    "models": { "free-forever": { "name": "free-forever" } }
+                }
+            }
+        }"#;
+        let cfg = ServiceRegistry::opencode_json_http_provider(content, "9router")
+            .expect("opencode.json 9router entry must parse");
+        assert_eq!(cfg.id, "9router");
+        assert_eq!(cfg.provider_type, crate::provider::mappings::HTTP_PROVIDER_TYPE);
+        assert_eq!(cfg.mode, "http");
+        assert_eq!(cfg.base_url.as_deref(), Some("http://127.0.0.1:20128/v1"));
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-test-key"));
+        assert_eq!(cfg.models, vec!["9router/free-forever".to_string()]);
+        assert!(cfg.enabled && !cfg.bridge);
+
+        // Missing provider / missing baseURL fail closed to None.
+        assert!(ServiceRegistry::opencode_json_http_provider(content, "nope").is_none());
+        assert!(ServiceRegistry::opencode_json_http_provider("{}", "9router").is_none());
+        assert!(ServiceRegistry::opencode_json_http_provider("not json", "9router").is_none());
+    }
+
+    #[tokio::test]
+    async fn ninerouter_http_provider_resolves_and_strips_upstream_model() {
+        // FIX-MASTER-HTTP-FAILOVER: gateway "9router/free-forever" must
+        // execute via HTTP with upstream model "free-forever".
+        let registry = ServiceRegistry::new();
+        let cfg = ProviderConfig {
+            id: "9router".to_string(),
+            enabled: true,
+            provider_type: crate::provider::mappings::HTTP_PROVIDER_TYPE.to_string(),
+            mode: "http".to_string(),
+            adapter: crate::provider::mappings::OPENAI_COMPATIBLE_ADAPTER.to_string(),
+            base_url: Some("http://127.0.0.1:20128/v1".to_string()),
+            chat_completions_path: "/chat/completions".to_string(),
+            models_path: "/models".to_string(),
+            api_key: Some("sk-test-key".to_string()),
+            mapping_status: "verified".to_string(),
+            forward_tools: true,
+            models: vec!["9router/free-forever".to_string()],
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        assert!(registry.register_http_provider(&cfg).await);
+        assert!(registry.is_http_provider("9router").await);
+        assert_eq!(
+            registry.provider_for_model("9router/free-forever").await.as_deref(),
+            Some("9router")
+        );
+        assert_eq!(
+            registry.upstream_model_for("9router/free-forever").await.as_deref(),
+            Some("free-forever")
+        );
+        assert_eq!(
+            registry.select_execution_mode("9router/free-forever", true).await,
+            ExecutionMode::Http
+        );
+        // ensure_* finds the already-registered provider without opencode.json.
+        assert_eq!(
+            registry.ensure_master_http_failover_provider(Some("9router")).await.as_deref(),
+            Some("9router")
         );
     }
 

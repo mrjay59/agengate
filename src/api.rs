@@ -359,6 +359,28 @@ fn derive_auto_session_id(
     format!("auto:{:016x}", h.finish())
 }
 
+/// FIX-MASTER-HTTP-FAILOVER: decide the master-local HTTP failover plan.
+/// Returns `Some((provider_id, gateway_model))` only in `http` mode with a
+/// resolved HTTP provider; workers then never CLI-degrade. Any other mode
+/// (default `""`/`"node"`) keeps the legacy worker free-forever degrade.
+fn master_http_failover_plan(
+    mode: &str,
+    provider_id: Option<String>,
+    failover_model: &str,
+) -> Option<(String, String)> {
+    if !mode.trim().eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let pid = provider_id.filter(|s| !s.trim().is_empty())?;
+    let model = failover_model.trim();
+    let model = if model.is_empty() {
+        format!("{pid}/free-forever")
+    } else {
+        model.to_string()
+    };
+    Some((pid, model))
+}
+
 async fn chat_completions(
     State(registry): State<Arc<ServiceRegistry>>,
     headers: HeaderMap,
@@ -393,6 +415,10 @@ async fn chat_completions(
         request.agentgate_allow_local_failover = true;
     }
     let response_session_id = request.session_id.clone();
+    // FIX-MASTER-HTTP-FAILOVER: set inside the master block when the master
+    // itself must execute the quota failover over HTTP (bypasses the local
+    // node admission slot below — HTTP execution is not a node CLI slot).
+    let mut master_http_fallthrough = false;
     info!(
         "Request received: model={}, stream={:?}, messages={}, session_id={}",
         request.model,
@@ -473,6 +499,38 @@ async fn chat_completions(
             }
         }
 
+        // FIX-MASTER-HTTP-FAILOVER: in "http" mode workers only ever serve
+        // healthy models. When every eligible node surfaced a quota /
+        // no-route error for the original model, the master executes the
+        // failover itself over HTTP (9router) instead of throwing
+        // free-forever at more workers or CLI-degrading on one of them.
+        if cfg.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http") {
+            let pid = registry
+                .ensure_master_http_failover_provider(
+                    cfg.cluster.master.quota_failover_provider.as_deref(),
+                )
+                .await;
+            if let Some((pid, gw_model)) = master_http_failover_plan(
+                &cfg.cluster.master.quota_failover_mode,
+                pid,
+                &cfg.cluster.master.quota_failover_model,
+            ) {
+                // Sticky-session continuity: keep the original session id so
+                // the HTTP failover stays in the same conversation.
+                tracing::info!(
+                    event = "cluster.master_http_failover",
+                    provider_id = %pid,
+                    failover_model = %gw_model,
+                    original_model = %request.model,
+                    "all nodes exhausted for original model; master executes HTTP failover"
+                );
+                request.model = gw_model;
+                request.provider = Some(pid);
+                master_http_fallthrough = true;
+            }
+        }
+
+        if !master_http_fallthrough {
         // If the original model failed on all nodes, try free-forever once.
         let mut req = request.clone();
         req.model = "opencode/9router/free-forever".to_string();
@@ -506,9 +564,13 @@ async fn chat_completions(
                 Ok(_) => return res,
             }
         }
+        } // end legacy worker free-forever loop (skipped in http failover mode)
 
         // If we got here, no worker node handled the request.
-        if !cfg.cluster.master.can_execute {
+        if master_http_fallthrough {
+            // Fall through to local HTTP execution below; request.model /
+            // request.provider were rewritten to the HTTP failover target.
+        } else if !cfg.cluster.master.can_execute {
             // All eligible nodes surfaced errors (e.g. quota on the requested
             // model, which each node now tries model-first before surfacing).
             // One final attempt on the first tried node, allowed to degrade
@@ -533,19 +595,26 @@ async fn chat_completions(
     }
 
     // Node/local execution admission limit (cluster max active sessions).
-    let _local_slot = match registry.cluster.try_acquire_local_slot_guard() {
-        Some(g) => g,
-        None => {
-            let max = registry.cluster.local_max_inflight();
-            let cur = registry.cluster.local_inflight();
-            return Err(AppError::QuotaExceeded {
-                reason: format!(
-                    "Node ini sedang penuh: {} sesi aktif (maks {}). Request ditolak, coba node/master lain.",
-                    cur, max
-                ),
-                scope: "node_capacity".to_string(),
-                reset_at: None,
-            });
+    // FIX-MASTER-HTTP-FAILOVER: master HTTP failover executes directly
+    // against the upstream HTTP provider and must not consume (or be
+    // rejected by) the local node execution slot.
+    let _local_slot: Option<crate::cluster::LocalSlotGuard> = if master_http_fallthrough {
+        None
+    } else {
+        match registry.cluster.try_acquire_local_slot_guard() {
+            Some(g) => Some(g),
+            None => {
+                let max = registry.cluster.local_max_inflight();
+                let cur = registry.cluster.local_inflight();
+                return Err(AppError::QuotaExceeded {
+                    reason: format!(
+                        "Node ini sedang penuh: {} sesi aktif (maks {}). Request ditolak, coba node/master lain.",
+                        cur, max
+                    ),
+                    scope: "node_capacity".to_string(),
+                    reset_at: None,
+                });
+            }
         }
     };
 
@@ -590,8 +659,19 @@ async fn chat_completions(
         request.tools = None;
     }
 
-    // Resolve model alias (e.g., "gpt-4o" → "agg/opencode/beam-free")
-    let resolved_model = registry.resolve_model_alias(&request.model);
+    // Resolve model alias (e.g., "gpt-4o" → "agg/opencode/beam-free").
+    // FIX-MASTER-HTTP-FAILOVER: an explicitly pinned HTTP provider keeps
+    // its model id verbatim — the legacy alias table would otherwise
+    // remap "9router/free-forever" back to the CLI opencode provider.
+    let explicit_http_provider = match &request.provider {
+        Some(pid) => registry.is_http_provider(pid).await,
+        None => false,
+    };
+    let resolved_model = if explicit_http_provider {
+        request.model.clone()
+    } else {
+        registry.resolve_model_alias(&request.model)
+    };
     if resolved_model != request.model {
         info!("Model alias resolved: {} -> {}", request.model, resolved_model);
     }
@@ -1981,7 +2061,7 @@ async fn bridge_resolve(
 
 #[cfg(test)]
 mod auto_session_id_tests {
-    use super::derive_auto_session_id;
+    use super::{derive_auto_session_id, master_http_failover_plan};
     use crate::types::{ChatMessage, MessageRole};
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {
@@ -2044,6 +2124,25 @@ mod auto_session_id_tests {
             derive_auto_session_id("aggate", None, &c1),
             derive_auto_session_id("aggate", None, &c2)
         );
+    }
+
+    #[test]
+    fn master_http_failover_plan_matrix() {
+        // http mode + resolved provider → master executes HTTP failover.
+        assert_eq!(
+            master_http_failover_plan("http", Some("9router".into()), "9router/free-forever"),
+            Some(("9router".to_string(), "9router/free-forever".to_string()))
+        );
+        // Case/whitespace tolerant; empty model derives "{pid}/free-forever".
+        assert_eq!(
+            master_http_failover_plan(" HTTP ", Some("9router".into()), "  "),
+            Some(("9router".to_string(), "9router/free-forever".to_string()))
+        );
+        // No HTTP provider available → legacy worker degrade.
+        assert_eq!(master_http_failover_plan("http", None, "9router/free-forever"), None);
+        // Legacy modes never plan HTTP execution.
+        assert_eq!(master_http_failover_plan("", Some("9router".into()), "x"), None);
+        assert_eq!(master_http_failover_plan("node", Some("9router".into()), "x"), None);
     }
 
     #[test]

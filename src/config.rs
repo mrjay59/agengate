@@ -934,10 +934,31 @@ pub struct MasterConfig {
     pub sticky_session: bool,
     #[serde(default)]
     pub nodes: Vec<SeedNodeConfig>,
+    /// FIX-MASTER-HTTP-FAILOVER: how the master answers when every worker
+    /// surfaced a quota/no-route error for the original model.
+    /// `""`/`"node"` (default) = legacy behaviour: retry
+    /// `opencode/9router/free-forever` on workers, then one final
+    /// allow-local-failover attempt on the first node (CLI degrade).
+    /// `"http"` = workers only ever serve healthy models; the master
+    /// executes the failover itself against an HTTP OpenAI-compatible
+    /// 9router provider (see `[[provider]]` `type = "http_openai_compatible"`,
+    /// or the `provider.9router` entry in `opencode.json` as fallback).
+    #[serde(default)]
+    pub quota_failover_mode: String,
+    /// HTTP provider id for master failover. Default resolution: this
+    /// value, then `"9router"`, then the same id in `opencode.json`.
+    #[serde(default)]
+    pub quota_failover_provider: Option<String>,
+    /// Gateway model id used for master HTTP failover. The upstream model
+    /// is the part after the provider prefix (`9router/free-forever` →
+    /// upstream `free-forever`).
+    #[serde(default = "default_quota_failover_model")]
+    pub quota_failover_model: String,
 }
 
 fn default_master_self_node_id() -> String { "node-master".to_string() }
 fn default_scheduler() -> String { "least_inflight_weighted".to_string() }
+fn default_quota_failover_model() -> String { "9router/free-forever".to_string() }
 
 impl Default for MasterConfig {
     fn default() -> Self {
@@ -947,6 +968,9 @@ impl Default for MasterConfig {
             scheduler: default_scheduler(),
             sticky_session: true,
             nodes: Vec::new(),
+            quota_failover_mode: String::new(),
+            quota_failover_provider: None,
+            quota_failover_model: default_quota_failover_model(),
         }
     }
 }
@@ -1166,6 +1190,10 @@ mode = "standalone"   # standalone | master | node
 # self_node_id = "my-master"
 # scheduler = "least_inflight_weighted"
 # sticky_session = true
+# quota_failover_mode = "http"   # http = master executes quota failover itself
+#                                # via HTTP 9router; "" / "node" = legacy worker degrade
+# quota_failover_provider = "9router"
+# quota_failover_model = "9router/free-forever"  # upstream model: "free-forever"
 
 [routing]
 no_tools_policy = "chat_only"
@@ -1249,6 +1277,35 @@ forward_stream = true
 stream_idle_timeout_secs = 300
 verify_tls = true
 quota_exhausted_statuses = [429]
+
+# -----------------------------------------------------------------------------
+# 9router (OpenAI-compatible HTTP provider) — master quota failover target
+# FIX-MASTER-HTTP-FAILOVER: when every worker surfaced quota/no-route for
+# the original model, the master in "http" mode executes the failover
+# against this provider directly over HTTP — workers never CLI-degrade.
+# base_url may be a local endpoint (e.g. Docker 9router on the master:
+# "http://127.0.0.1:20128/v1") or a public one. If this provider is not
+# enabled, the master falls back to provider.9router (baseURL + apiKey)
+# from opencode.json. API key: set env NINEROUTER_API_KEY via a systemd
+# EnvironmentFile (mode 600) — never commit an inline key to the repo.
+# -----------------------------------------------------------------------------
+[[provider]]
+id = "9router"
+type = "http_openai_compatible"
+mode = "http"
+adapter = "openai_compatible_chat"
+base_url = "http://127.0.0.1:20128/v1"
+chat_completions_path = "/chat/completions"
+models_path = "/models"
+auth_type = "bearer"
+api_key_env = "NINEROUTER_API_KEY"
+mapping_status = "verified"
+enabled = false
+bridge = false
+models = ["9router/free-forever"]
+timeout_secs = 120
+forward_tools = true
+forward_stream = true
 
 # =============================================================================
 # SECURITY HARDENING GUIDE
@@ -1348,6 +1405,36 @@ mod tests {
         let generated: Config = toml::from_str(default_config_content())
             .expect("generated default config must be valid TOML");
         assert_nvidia_mapping(&generated, "default_config_content()");
+    }
+
+    #[test]
+    fn master_quota_failover_http_config_parses_and_defaults() {
+        // Defaults: legacy worker degrade, default gateway model.
+        let legacy: Config = toml::from_str(
+            "[cluster]\nmode = \"master\"\n[cluster.master]\ncan_execute = false\n",
+        )
+        .expect("legacy master config must parse");
+        assert_eq!(legacy.cluster.master.quota_failover_mode, "");
+        assert_eq!(legacy.cluster.master.quota_failover_provider, None);
+        assert_eq!(legacy.cluster.master.quota_failover_model, "9router/free-forever");
+
+        // Explicit http mode (FIX-MASTER-HTTP-FAILOVER).
+        let http: Config = toml::from_str(concat!(
+            "[cluster]\nmode = \"master\"\n",
+            "[cluster.master]\ncan_execute = false\n",
+            "quota_failover_mode = \"http\"\n",
+            "quota_failover_provider = \"9router\"\n",
+            "quota_failover_model = \"9router/free-forever\"\n",
+        ))
+        .expect("http master config must parse");
+        assert_eq!(http.cluster.master.quota_failover_mode, "http");
+        assert_eq!(http.cluster.master.quota_failover_provider.as_deref(), Some("9router"));
+        assert_eq!(http.cluster.master.quota_failover_model, "9router/free-forever");
+
+        // Code defaults match.
+        let d = MasterConfig::default();
+        assert_eq!(d.quota_failover_mode, "");
+        assert_eq!(d.quota_failover_model, "9router/free-forever");
     }
 
     #[test]
