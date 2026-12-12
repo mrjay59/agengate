@@ -30,6 +30,30 @@ Binary output:
 - Windows: `target\release\agentgate.exe`
 - Linux/macOS: `target/release/agentgate`
 
+### Install with one command
+
+Downloads the latest release (SHA-256 verified), installs the binary, writes/merges the
+config, registers a service (systemd on Linux, NSSM on Windows), starts it, and checks
+`/health`. Existing config sections other than `[server]`/`[cluster]` are preserved and
+backups are made first. Review the script before running it.
+
+Linux (as root):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/mrjay59/agengate/recover/scripts/install.sh) \
+  --mode=node --master-url=http://100.80.212.87:8780
+# add --dry-run to only print the plan
+```
+
+Windows (PowerShell as Administrator):
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/mrjay59/agengate/recover/scripts/install.ps1 -OutFile $env:TEMP\ag-install.ps1; & $env:TEMP\ag-install.ps1 -Mode node -MasterUrl http://100.80.212.87:8780"
+# add -DryRun to only print the plan
+```
+
+See `docs/agentgate-cluster.md` for master/node configuration details.
+
 ### 2) Create a config
 
 Copy the example config and edit it:
