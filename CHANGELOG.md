@@ -1,5 +1,26 @@
 # Changelog — AgentGate
 
+## 0.3.56 — 2026-12-12
+
+### Session-id matching (choice A) + process-group kill guard
+- The fallback auto session id is now derived from a stable anchor
+  (model + caller identity + first message + first non-system message)
+  instead of the whole pre-assistant prefix, so every turn of the same
+  conversation matches the same session id and keeps its CLI context
+  even when the client never sends `session_id`. Different chats still
+  differ by their opening user message; clients needing isolation
+  should send an explicit `session_id` / `x-session-id`.
+- Bridge session cleanup (`close()` and wait paths in the
+  opencode/gemini/claude/ollama providers) now verifies the target
+  process group before signalling it: the group signal is skipped
+  unless the child is its group leader and the group is not
+  agentgate's own. Live journals showed the gateway receiving SIGTERM
+  within milliseconds of orphan-guard session closes (a child sharing
+  the gateway's group, or forwarding `kill(0, SIGTERM)`), which — with
+  systemd `Restart=on-failure` — left node5 permanently dead. Nodes
+  should use `Restart=always`.
+- 161 lib tests pass (3 new auto-session-id tests).
+
 ## 0.3.55 — 2026-12-11
 
 ### Cluster routing: per-node model state (master-managed rotation)

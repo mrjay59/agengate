@@ -11,6 +11,40 @@ use tracing::{info, warn};
 
 use crate::bridge::ContinuationOutput;
 
+/// FIX-PGID-GUARD: signal a CLI child's whole process group only when it is
+/// provably safe. Live journals (node5/node-asterisk, 2026-12-12) showed
+/// agentgate receiving SIGTERM within milliseconds of `bridge.opencode.close`
+/// group-kills, i.e. a child that shared agentgate's process group (or
+/// forwarded `kill(0, SIGTERM)`) terminated the gateway itself; systemd
+/// `Restart=on-failure` then left node5 dead. Group-kill is therefore only
+/// issued when the target pid is its own group leader AND that group is not
+/// ours. Callers still `child.kill()` the direct child unconditionally, so
+/// skipping the group signal only risks leftover grandchildren, never a
+/// self-kill.
+#[cfg(unix)]
+pub async fn kill_process_group_safely(pid: u32, sig: &str) {
+    let my_pgid = unsafe { libc::getpgrp() };
+    let target_pgid = unsafe { libc::getpgid(pid as i32) };
+    if target_pgid < 0 || target_pgid != pid as i32 || target_pgid == my_pgid {
+        warn!(
+            target: "bridge.pgid_guard",
+            child_pid = pid,
+            sig,
+            target_pgid,
+            my_pgid,
+            "skipping process-group kill (pgid check failed); direct child kill still applies"
+        );
+        return;
+    }
+    let _ = tokio::process::Command::new("kill")
+        .args([&format!("-{sig}"), &format!("-{pid}")])
+        .output()
+        .await;
+}
+
+#[cfg(not(unix))]
+pub async fn kill_process_group_safely(_pid: u32, _sig: &str) {}
+
 /// MCP server configuration for bridge connection
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {

@@ -1388,13 +1388,11 @@ impl BridgeSession for OpenCodeSession {
                     .output()
                     .await;
             }
-            // Kill the whole process group (spawned with process_group(0)).
+            // Kill the whole process group (spawned with process_group(0)),
+            // but never our own group (FIX-PGID-GUARD: self-SIGTERM fix).
             #[cfg(unix)]
             if let Some(pid) = pid {
-                let _ = tokio::process::Command::new("kill")
-                    .args(["-TERM", &format!("-{}", pid)])
-                    .output()
-                    .await;
+                crate::provider::bridge::kill_process_group_safely(pid, "TERM").await;
             }
             let _ = child.kill().await;
             // Bound wait so close() cannot hang on a stuck child/MCP tree.
@@ -1403,10 +1401,7 @@ impl BridgeSession for OpenCodeSession {
                 Err(_) => {
                     #[cfg(unix)]
                     if let Some(pid) = pid {
-                        let _ = tokio::process::Command::new("kill")
-                            .args(["-KILL", &format!("-{}", pid)])
-                            .output()
-                            .await;
+                        crate::provider::bridge::kill_process_group_safely(pid, "KILL").await;
                     }
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1525,7 +1520,7 @@ impl BridgeSession for OpenCodeSession {
                     }
                     #[cfg(unix)]
                     if let Some(pid) = pid {
-                        let _ = tokio::process::Command::new("kill").args(["-TERM", &format!("-{}", pid)]).output().await;
+                        crate::provider::bridge::kill_process_group_safely(pid, "TERM").await;
                     }
                     let _ = child.kill().await;
                     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -1540,7 +1535,7 @@ impl BridgeSession for OpenCodeSession {
                             }
                             #[cfg(unix)]
                             if let Some(pid) = pid {
-                                let _ = tokio::process::Command::new("kill").args(["-KILL", &format!("-{}", pid)]).output().await;
+                                crate::provider::bridge::kill_process_group_safely(pid, "KILL").await;
                             }
                             let _ = child.start_kill();
                             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1664,7 +1659,7 @@ impl BridgeSession for OpenCodeSession {
                     }
                     #[cfg(unix)]
                     if let Some(pid) = pid {
-                        let _ = tokio::process::Command::new("kill").args(["-TERM", &format!("-{}", pid)]).output().await;
+                        crate::provider::bridge::kill_process_group_safely(pid, "TERM").await;
                     }
                     let _ = child.kill().await;
                     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -1679,7 +1674,7 @@ impl BridgeSession for OpenCodeSession {
                             }
                             #[cfg(unix)]
                             if let Some(pid) = pid {
-                                let _ = tokio::process::Command::new("kill").args(["-KILL", &format!("-{}", pid)]).output().await;
+                                crate::provider::bridge::kill_process_group_safely(pid, "KILL").await;
                             }
                             let _ = child.start_kill();
                             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

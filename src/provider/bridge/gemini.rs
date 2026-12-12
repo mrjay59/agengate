@@ -661,10 +661,7 @@ impl BridgeSession for GeminiSession {
             }
             #[cfg(unix)]
             if let Some(pid) = pid {
-                let _ = tokio::process::Command::new("kill")
-                    .args(["-TERM", &format!("-{}", pid)])
-                    .output()
-                    .await;
+                crate::provider::bridge::kill_process_group_safely(pid, "TERM").await;
             }
             let _ = child.kill().await;
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -672,10 +669,7 @@ impl BridgeSession for GeminiSession {
                 Err(_) => {
                     #[cfg(unix)]
                     if let Some(pid) = pid {
-                        let _ = tokio::process::Command::new("kill")
-                            .args(["-KILL", &format!("-{}", pid)])
-                            .output()
-                            .await;
+                        crate::provider::bridge::kill_process_group_safely(pid, "KILL").await;
                     }
                     let _ = child.start_kill();
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -765,7 +759,7 @@ impl BridgeSession for GeminiSession {
                     warn!("Gemini process did not exit; killing it");
                     #[cfg(unix)]
                     if let Some(pid) = pid {
-                        let _ = tokio::process::Command::new("kill").args(["-TERM", &format!("-{}", pid)]).output().await;
+                        crate::provider::bridge::kill_process_group_safely(pid, "TERM").await;
                     }
                     let _ = child.kill().await;
                     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -773,7 +767,7 @@ impl BridgeSession for GeminiSession {
                         Err(_) => {
                             #[cfg(unix)]
                             if let Some(pid) = pid {
-                                let _ = tokio::process::Command::new("kill").args(["-KILL", &format!("-{}", pid)]).output().await;
+                                crate::provider::bridge::kill_process_group_safely(pid, "KILL").await;
                             }
                             let _ = child.start_kill();
                             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

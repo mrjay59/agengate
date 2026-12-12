@@ -299,6 +299,66 @@ fn validate_tool_count(count: usize, max_tools: usize) -> Result<(), String> {
     }
 }
 
+/// FIX-SESSION-MATCH (choice A): derive the fallback auto session id from a
+/// stable conversation anchor so every turn of the same conversation matches
+/// already the same id.
+///
+/// The anchor is model + caller identity (when authenticated) + the first
+/// message + the first non-system message. Later turns only append messages
+/// after that anchor, so hashing the whole prefix (the previous behaviour,
+/// FIX-SESSION-MIXING) changed the id on every turn and lost CLI-session
+/// context. Two different chats still differ as soon as their first
+/// user/tool message differs; two chats with an identical opening share a
+/// session (accepted trade-off of choice A — clients that need isolation
+/// must send an explicit `session_id` / `x-session-id` header).
+fn derive_auto_session_id(
+    model: &str,
+    identity: Option<&crate::keystore::KeyIdentity>,
+    messages: &[crate::types::ChatMessage],
+) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    model.hash(&mut h);
+    if let Some(kid) = identity {
+        kid.id.hash(&mut h);
+        kid.name.hash(&mut h);
+        kid.static_key.hash(&mut h);
+    }
+    // Anchor: first message, plus first non-system message (when different).
+    // Hashing only the first message would collapse every chat sharing the
+    // usual identical system prompt into one session.
+    let mut anchor_idx: Vec<usize> = Vec::new();
+    if !messages.is_empty() {
+        anchor_idx.push(0);
+    }
+    if let Some(pos) = messages
+        .iter()
+        .position(|m| !matches!(m.role, crate::types::MessageRole::System))
+    {
+        if pos != 0 {
+            anchor_idx.push(pos);
+        }
+    }
+    for &idx in &anchor_idx {
+        let m = &messages[idx];
+        m.role.to_string().hash(&mut h);
+        if let Some(c) = &m.content {
+            c.hash(&mut h);
+        }
+        if let Some(tc) = &m.tool_calls {
+            for t in tc {
+                t.id.hash(&mut h);
+                t.function.name.hash(&mut h);
+                t.function.arguments.hash(&mut h);
+            }
+        }
+        if let Some(id) = &m.tool_call_id {
+            id.hash(&mut h);
+        }
+    }
+    format!("auto:{:016x}", h.finish())
+}
+
 async fn chat_completions(
     State(registry): State<Arc<ServiceRegistry>>,
     headers: HeaderMap,
@@ -318,31 +378,11 @@ async fn chat_completions(
         if let Some(sid) = header_sid.or(user_sid) {
             request.session_id = Some(sid);
         } else {
-            // Fallback: derive a stable session key from conversation shape so multi-turn
-            // clients that don't send session_id still reuse the same CLI session.
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            request.model.hash(&mut h);
-            // FIX-SESSION-MIXING: include key identity + conversation prefix before the
-            // first assistant message to avoid collapsing different chats that start
-            // with the same prompt into one auto session.
-            if let Some(kid) = crate::keystore::identity_from_headers(&headers) {
-                kid.id.hash(&mut h);
-                kid.name.hash(&mut h);
-                kid.static_key.hash(&mut h);
-            }
-            let mut saw_assistant = false;
-            for m in &request.messages {
-                if matches!(m.role, crate::types::MessageRole::Assistant) { saw_assistant = true; break; }
-                m.role.to_string().hash(&mut h);
-                if let Some(c) = &m.content { c.hash(&mut h); }
-                if let Some(tc) = &m.tool_calls {
-                    for t in tc { t.id.hash(&mut h); t.function.name.hash(&mut h); t.function.arguments.hash(&mut h); }
-                }
-                if let Some(id) = &m.tool_call_id { id.hash(&mut h); }
-            }
-            if !saw_assistant { request.messages.len().hash(&mut h); }
-            let sid = format!("auto:{:016x}", h.finish());
+            // Fallback: FIX-SESSION-MATCH (choice A) — stable anchor so all
+            // turns of the same conversation reuse the same CLI session even
+            // when the client never sends session_id.
+            let identity = crate::keystore::identity_from_headers(&headers);
+            let sid = derive_auto_session_id(&request.model, identity.as_ref(), &request.messages);
             request.session_id = Some(sid);
         }
     }
@@ -1938,6 +1978,86 @@ async fn bridge_resolve(
 
 // stream idle timeout is plumbed from DefaultsConfig.stream_idle_timeout_secs
 // (env AGENTGATE_STREAM_IDLE_TIMEOUT_SECS overrides) via ServiceRegistry.stream_idle_timeout.
+
+#[cfg(test)]
+mod auto_session_id_tests {
+    use super::derive_auto_session_id;
+    use crate::types::{ChatMessage, MessageRole};
+
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: Some(content.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_conversation_later_turns_match() {
+        // Turn 1: system + first user. Turn 2/3 append assistant/tool/user —
+        // the id must not change (choice A).
+        let turn1 = vec![
+            msg(MessageRole::System, "you are helpful"),
+            msg(MessageRole::User, "fix the login bug"),
+        ];
+        let turn2 = vec![
+            msg(MessageRole::System, "you are helpful"),
+            msg(MessageRole::User, "fix the login bug"),
+            msg(MessageRole::Assistant, "looking into it"),
+            msg(MessageRole::User, "and add a test"),
+        ];
+        let turn3 = vec![
+            msg(MessageRole::System, "you are helpful"),
+            msg(MessageRole::User, "fix the login bug"),
+            msg(MessageRole::Assistant, "adding test"),
+            msg(MessageRole::Tool, "1 passed"),
+            msg(MessageRole::User, "now commit it"),
+        ];
+        let id1 = derive_auto_session_id("aggate", None, &turn1);
+        assert!(id1.starts_with("auto:"));
+        assert_eq!(id1, derive_auto_session_id("aggate", None, &turn2));
+        assert_eq!(id1, derive_auto_session_id("aggate", None, &turn3));
+    }
+
+    #[test]
+    fn different_opening_or_model_differs() {
+        let a = vec![msg(MessageRole::User, "hello")];
+        let b = vec![msg(MessageRole::User, "hallo")];
+        assert_ne!(
+            derive_auto_session_id("aggate", None, &a),
+            derive_auto_session_id("aggate", None, &b)
+        );
+        assert_ne!(
+            derive_auto_session_id("aggate", None, &a),
+            derive_auto_session_id("opencode/muse-ember-1.1-free", None, &a)
+        );
+        // Same system prompt must not collapse different chats.
+        let c1 = vec![
+            msg(MessageRole::System, "shared system"),
+            msg(MessageRole::User, "chat one"),
+        ];
+        let c2 = vec![
+            msg(MessageRole::System, "shared system"),
+            msg(MessageRole::User, "chat two"),
+        ];
+        assert_ne!(
+            derive_auto_session_id("aggate", None, &c1),
+            derive_auto_session_id("aggate", None, &c2)
+        );
+    }
+
+    #[test]
+    fn empty_and_system_only_do_not_panic() {
+        let empty = derive_auto_session_id("m", None, &[]);
+        assert_eq!(empty, derive_auto_session_id("m", None, &[]));
+        let sys_only = vec![msg(MessageRole::System, "s")];
+        assert_eq!(
+            derive_auto_session_id("m", None, &sys_only),
+            derive_auto_session_id("m", None, &sys_only)
+        );
+        assert_ne!(empty, derive_auto_session_id("m", None, &sys_only));
+    }
+}
 
 #[cfg(test)]
 mod tool_limit_tests {
