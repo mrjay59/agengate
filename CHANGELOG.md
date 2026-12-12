@@ -1,5 +1,17 @@
 # Changelog — AgentGate
 
+## 0.3.60 — 2026-12-12
+
+### Hotfix: serve startup must register HTTP providers as HTTP
+- The `serve` provider loop in `main.rs` CLI-registered every
+  `[[provider]]` entry, ignoring the HTTP branch in
+  `register_configured`. HTTP providers from `agentgate.toml`
+  (9router, nvidia) therefore never registered at startup
+  (`provider_unavailable`, bogus CLI entry). The loop now branches
+  on `type = "http_openai_compatible"` like `register_configured`.
+- 166 lib tests pass; live-verified on node-ai (provider registers at
+  startup, master HTTP failover executes against local 9router).
+
 ## 0.3.59 — 2026-12-12
 
 ### Hotfix: HTTP catalog ids must win over the legacy alias table

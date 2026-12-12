@@ -261,6 +261,15 @@ async fn main() -> Result<()> {
                 }).await;
             }
             for provider_cfg in &config.provider {
+                // FIX-HTTP-REGISTER: HTTP OpenAI-compatible providers must
+                // register as HTTP upstreams, never as CLI providers.
+                // (Previously this loop CLI-registered every entry, so
+                // toml HTTP providers such as 9router/nvidia were ignored
+                // at serve startup and only appeared via lazy fallbacks.)
+                if provider_cfg.provider_type == agentgate::provider::mappings::HTTP_PROVIDER_TYPE {
+                    registry.register_http_provider(provider_cfg).await;
+                    continue;
+                }
                 // Bridge-capable agents use the MCP bridge adapter (spec_tooling.md §12);
                 // set `bridge = false` on the provider to opt out.
                 tracing::info!(id = %provider_cfg.id, transport = ?provider_cfg.transport, "Loading provider config");
