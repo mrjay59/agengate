@@ -1,5 +1,13 @@
 # Changelog — AgentGate
 
+## 0.3.62 — 2026-12-12
+
+### Hotfix: Linux build broke on undeclared `nix` dependency
+- 0.3.61's orphan-sweep guards imported `nix::unistd::getpgid`, but
+  `nix` is not a direct dependency — Linux CI failed while Windows
+  check stayed green (cfg'd out). Replaced with `libc::getpgid` /
+  `libc::getpgrp` (already used elsewhere in the codebase).
+
 ## 0.3.61 — 2026-12-12
 
 ### Startup orphan sweep + process-group isolation for all CLI spawns

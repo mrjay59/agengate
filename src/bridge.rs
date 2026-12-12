@@ -4,8 +4,6 @@ use crate::types::Message;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-#[cfg(unix)]
-use nix::unistd::getpgid;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -577,9 +575,12 @@ impl BridgeServer {
     fn process_group_id_for_pid(pid: u32) -> Option<u32> {
         #[cfg(unix)]
         {
-            use nix::unistd::getpgid;
-            if let Ok(pgid) = getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))) {
-                Some(pgid.as_raw() as u32)
+            // FIX-LINUX-BUILD: use libc directly — the `nix` crate is not
+            // a direct dependency, so nix imports broke Linux CI while
+            // Windows check (cfg-out) stayed green.
+            let pgid = unsafe { libc::getpgid(pid as i32) };
+            if pgid > 0 {
+                Some(pgid as u32)
             } else {
                 None
             }
@@ -607,7 +608,10 @@ impl BridgeServer {
         
         // Get current process group ID for guard (Unix-only)
     #[cfg(unix)]
-    let current_pgid_opt: Option<u32> = nix::unistd::getpgid(None).ok().map(|p| p.as_raw() as u32);
+    let current_pgid_opt: Option<u32> = {
+        let pgid = unsafe { libc::getpgrp() };
+        if pgid > 0 { Some(pgid as u32) } else { None }
+    };
     #[cfg(not(unix))]
     let current_pgid_opt: Option<u32> = None;
 
