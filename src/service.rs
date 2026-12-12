@@ -1031,6 +1031,23 @@ impl ServiceRegistry {
 
     /// Resolve the provider for a model without spawning model-discovery commands.
     pub async fn provider_for_model(&self, model: &str) -> Option<String> {
+        // FIX-MASTER-HTTP-FAILOVER (0.3.58 bug): an explicitly registered
+        // HTTP catalog id must win over the legacy alias table. The live
+        // config aliases "9router/free_forever" (underscore-normalized
+        // from "9router/free-forever") to the CLI "opencode/9router/
+        // free-forever", which sent master HTTP failovers down the CLI
+        // path ("No chat_cmd defined for provider 9router"). Exact-match
+        // the raw (and agg-stripped) id against HTTP catalogs first.
+        {
+            let raw = model.strip_prefix("agg/").unwrap_or(model);
+            let http = self.http_providers.read().await;
+            if let Some((id, _)) = http
+                .iter()
+                .find(|(_, entry)| entry.models.iter().any(|m| m == raw))
+            {
+                return Some(id.clone());
+            }
+        }
         // Resolve model alias first (e.g., "gpt-4o" -> "agg/opencode/beam-free")
         let model = self.resolve_model_alias(model);
         // Strip "agg/" gateway namespace prefix if present
@@ -4017,6 +4034,50 @@ mod http_router_tests {
         assert_eq!(
             registry.ensure_master_http_failover_provider(Some("9router")).await.as_deref(),
             Some("9router")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_catalog_id_wins_over_legacy_alias_table() {
+        // Regression (0.3.58): live configs alias the underscore-normalized
+        // "9router/free_forever" to the CLI opencode model. An HTTP
+        // provider catalog id must still resolve to HTTP, or master
+        // failover dies with "No chat_cmd defined for provider 9router".
+        let mut registry = ServiceRegistry::new();
+        let mut routing = crate::config::RoutingConfig::default();
+        routing.model_aliases.insert(
+            "9router/free_forever".to_string(),
+            "opencode/9router/free-forever".to_string(),
+        );
+        registry.routing = routing;
+        let cfg = ProviderConfig {
+            id: "9router".to_string(),
+            enabled: true,
+            provider_type: crate::provider::mappings::HTTP_PROVIDER_TYPE.to_string(),
+            mode: "http".to_string(),
+            adapter: crate::provider::mappings::OPENAI_COMPATIBLE_ADAPTER.to_string(),
+            base_url: Some("http://127.0.0.1:20128/v1".to_string()),
+            chat_completions_path: "/chat/completions".to_string(),
+            models_path: "/models".to_string(),
+            api_key: Some("sk-test-key".to_string()),
+            mapping_status: "verified".to_string(),
+            forward_tools: true,
+            models: vec!["9router/free-forever".to_string()],
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        assert!(registry.register_http_provider(&cfg).await);
+        assert_eq!(
+            registry.provider_for_model("9router/free-forever").await.as_deref(),
+            Some("9router")
+        );
+        assert_eq!(
+            registry.upstream_model_for("9router/free-forever").await.as_deref(),
+            Some("free-forever")
+        );
+        assert_eq!(
+            registry.select_execution_mode("9router/free-forever", true).await,
+            ExecutionMode::Http
         );
     }
 

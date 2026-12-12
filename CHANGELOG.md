@@ -1,5 +1,14 @@
 # Changelog — AgentGate
 
+## 0.3.59 — 2026-12-12
+
+### Hotfix: HTTP catalog ids must win over the legacy alias table
+- `provider_for_model` now exact-matches the raw model id against
+  registered HTTP catalogs before alias resolution. Live configs alias
+  `9router/free_forever` to the CLI `opencode/9router/free-forever`,
+  which sent 0.3.58 master HTTP failovers down the CLI path
+  (`No chat_cmd defined for provider 9router`). 166 lib tests pass.
+
 ## 0.3.58 — 2026-12-12
 
 ### Hotfix: master HTTP failover fell through to "all cluster nodes failed"
