@@ -4,7 +4,7 @@
 //! skipped (RS16), CRLF is normalized (RS22), and oversized lines are dropped
 //! before parsing so a hostile child cannot exhaust memory.
 
-use super::event::{ActivityKind, FinishReason, RunEvent, ReasoningKind};
+use crate::reasoning::event::{ActivityKind, FinishReason, RunEvent, ReasoningKind, FunctionCall, ToolCall};
 use super::limit::normalize_line_endings;
 use std::collections::HashMap;
 
@@ -39,9 +39,45 @@ fn is_bracket_tool_trace_line(line: &str) -> bool {
     (known_prefix && (has_json_args || has_arrow || rest.is_empty())) || (has_json_args && has_arrow)
 }
 
+fn extract_function_call(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    if t.is_empty() { return None; }
+    let paren_idx = t.find('(')?;
+    if !t.ends_with(')') {
+        return None;
+    }
+    let name_part = t[..paren_idx].trim();
+    let args_part = t[paren_idx + 1..t.len() - 1].trim();
+    if name_part.is_empty() || !args_part.starts_with('{') || !args_part.ends_with('}') {
+        return None;
+    }
+    Some((name_part, args_part))
+}
+
 fn is_textual_tool_leak_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() { return false; }
+    // Function-call style Name({...}) detection for backstop scrub
+    if let Some((name, _args)) = extract_function_call(t) {
+        let name_ok = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
+        if name_ok {
+            let known_tool_ish = name.eq_ignore_ascii_case("read")
+                || name.eq_ignore_ascii_case("write")
+                || name.eq_ignore_ascii_case("edit")
+                || name.eq_ignore_ascii_case("grep")
+                || name.eq_ignore_ascii_case("glob")
+                || name.eq_ignore_ascii_case("execcommand")
+                || name.eq_ignore_ascii_case("exec_command")
+                || name.eq_ignore_ascii_case("bash")
+                || name.starts_with("team_")
+                || name.starts_with("mcp__")
+                || name.starts_with("default_api.");
+            if known_tool_ish {
+                return true;
+            }
+        }
+    }
     // Gemini/code-exec style
     if t.contains("default_api.") && (t.contains("print(") || t.starts_with("print(") || t.starts_with("default_api.")) {
         return true;
@@ -96,8 +132,7 @@ fn is_raw_tool_call_json(line: &str) -> bool {
     let is_jsonish = (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
     if !is_jsonish {
         return false;
-    }
-    // Gemini/code-exec style leaked tool call: [{"tool_code":"print(default_api...)"}]
+    }    // Gemini/code-exec style leaked tool call: [{"tool_code":"print(default_api...)"}]
     if t.contains("\"tool_code\"") {
         return true;
     }
@@ -321,12 +356,17 @@ impl ReasoningParser {
     }
 
     /// Register client-registered tool names for case-preserving lookup.
-    pub fn with_client_tools(&mut self, tool_names: impl IntoIterator<Item = String>) {
+        pub fn with_client_tools(&mut self, tool_names: impl IntoIterator<Item = String>) {
         let mut map = HashMap::new();
         for name in tool_names {
             map.insert(name.to_lowercase(), name);
         }
         self.tool_by_lower = Some(map);
+    }
+
+    // Helper to generate a unique tool call ID
+    fn generate_tool_call_id() -> String {
+        uuid::Uuid::new_v4().to_string()
     }
 
     /// Register client-registered tools from ToolDefinition slice.
@@ -399,44 +439,94 @@ impl ReasoningParser {
         stripped
     }
 
+    // Tries to recover function-call style tool calls from a plain text line.
+    // E.g., `Read({"file_path":"x"})`
+    fn try_recover_tool_call(&self, line: &str) -> Option<Vec<RunEvent>> {
+        let (tool_name_raw, args_json_str) = extract_function_call(line)?;
+        let tool_name_lower = tool_name_raw.to_lowercase();
+
+        let canonical_tool_name = self
+            .tool_by_lower
+            .as_ref()
+            .and_then(|map| map.get(&tool_name_lower))
+            .cloned()
+            .or_else(|| {
+                // Also check built-ins or common tool names
+                let is_builtin = matches!(
+                    tool_name_lower.as_str(),
+                    "read" | "write" | "edit" | "grep" | "glob" | "execute"
+                        | "exec_command" | "bash" | "list" | "patch" | "create"
+                        | "ls" | "cat" | "find" | "read_file" | "write_file"
+                        | "edit_file" | "list_dir" | "terminal"
+                ) || tool_name_raw.starts_with("team_")
+                    || tool_name_raw.starts_with("mcp__")
+                    || tool_name_raw.starts_with("default_api.");
+                if is_builtin { Some(tool_name_raw.to_string()) } else { None }
+            })?;
+
+        // Ensure the arguments are valid JSON
+        if !args_json_str.starts_with('{') || !args_json_str.ends_with('}') {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(args_json_str).ok()?;
+
+        // It's a valid, registered tool call
+        Some(vec![RunEvent::ToolCalls {
+            calls: vec![ToolCall {
+                id: Self::generate_tool_call_id(),
+                r#type: "function".to_string(),
+                function: FunctionCall {
+                    name: canonical_tool_name,
+                    arguments: args_json_str.to_string(),
+                },
+            }],
+        }])
+    }
+
+
     pub fn parse_line(&mut self, line: &str) -> Vec<RunEvent> {
         if line.len() > MAX_LINE_BYTES {
             return Vec::new();
         }
-        let line = normalize_line_endings(line);
-        let line = line.trim_end_matches(['\r', '\n']).trim();
-        if line.is_empty() || is_tool_trace_marker(line) {
+        let line_normalized = normalize_line_endings(line);
+        let trimmed_line = line_normalized.trim_end_matches(['\r', '\n']).trim();
+        if trimmed_line.is_empty() || is_tool_trace_marker(trimmed_line) {
             return Vec::new();
         }
 
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+        // Try to recover function-call style tool calls (e.g., Read({"file_path":"x"}))
+        if let Some(events) = self.try_recover_tool_call(trimmed_line) {
+            return events;
+        }
+
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed_line) {
             return self.parse_json(&value);
         }
         // A line that looks like JSON but failed to parse is corrupt (RS16):
         // skip it instead of forwarding it as assistant text.
-        if line.starts_with('{') {
+        if trimmed_line.starts_with('{') {
             return Vec::new();
         }
 
         // Plain text fallback (crosses line boundaries).
-        if line.starts_with('[') && line.contains(']') {
-            return self.parse_activity(line).into_iter().collect();
+        if trimmed_line.starts_with('[') && trimmed_line.contains(']') {
+            return self.parse_activity(trimmed_line).into_iter().collect();
         }
         // Ollama CLI inline reasoning markers:
         //   Thinking...
         //   <reasoning>
         //   ...done thinking.
-        if line.starts_with("Thinking...") {
+        if trimmed_line.starts_with("Thinking...") {
             return self.ensure_reasoning_start(ReasoningKind::Raw);
         }
-        if line.contains("done thinking") {
+        if trimmed_line.contains("done thinking") {
             return self.end_reasoning();
         }
-        if self.in_reasoning || line.starts_with("<think>") || line.starts_with("Thinking:") {
+        if self.in_reasoning || trimmed_line.starts_with("<think>") || trimmed_line.starts_with("Thinking:") {
             let mut events = self.ensure_reasoning_start(ReasoningKind::Raw);
             events.push(RunEvent::ReasoningDelta {
                 block: self.current_block,
-                text: format!("{}\n", line),
+                text: format!("{}\n", trimmed_line),
             });
             return events;
         }
@@ -445,7 +535,7 @@ impl ReasoningParser {
         // Preserve line boundaries for plain-text CLI output (`ollama run`,
         // `gemini generate`, …). Without the trailing newline, consecutive
         // stdout lines would be concatenated into a single run-on paragraph.
-        let text = scrub_tool_trace_text(&format!("{}\n", line));
+        let text = scrub_tool_trace_text(&format!("{}\n", trimmed_line));
         if !text.is_empty() {
             events.push(RunEvent::Text { text });
         }

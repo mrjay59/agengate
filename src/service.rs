@@ -73,7 +73,7 @@ fn provider_error_to_app_error(e: anyhow::Error) -> AppError {
 
 /// FIX-QUOTA-METRIC: detect provider.free-limit / HTTP 429 errors and record
 /// them so free-tier exhaustion is observable at /_metrics.
-fn is_quota_error(e: &str) -> bool {
+pub fn is_quota_error(e: &str) -> bool {
     let lower = e.to_lowercase();
     lower.contains("provider.free-limit")
         || lower.contains("free usage limit")

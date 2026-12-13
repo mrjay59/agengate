@@ -6,6 +6,7 @@ use crate::reasoning::{
     Coalescer, CoalescerSettings, ReasoningFormat, ReasoningKind, ReasoningPipeline, RunEvent,
 };
 use crate::service::ServiceRegistry;
+use crate::stream_utils::{classify_stream_prefix, StreamPrefix};
 use crate::types::{
     AddKeyRequest, AddMcpRequest, AddProviderRequest, ChatCompletionRequest,
     ModelsResponse, ProxyRequest, AddSkillRequest, RuntimeContext,
@@ -469,7 +470,10 @@ async fn chat_completions(
         let mut exclude: Vec<String> = Vec::new();
         let mut first_tried: Option<crate::cluster::NodeRecord> = None;
         let mut final_res: Option<Result<axum::response::Response, AppError>> = None;
-        for _attempt in 0..3 {
+        // Attempts = min(node count, 3). Use node count if >=3.
+        let eligible_node_count = registry.cluster.node_count().await;
+        let max_attempts = std::cmp::max(3, eligible_node_count);
+        for _attempt in 0..max_attempts {
             let Some(target) = registry.cluster.select_node_excluding(request.session_id.as_deref(), &exclude, Some(&request.model)).await else { break; };
             let self_id = cfg.cluster.master.self_node_id.clone();
             let is_self = target.id == self_id || crate::cluster::is_loopback_url(&target.url);
@@ -2763,13 +2767,91 @@ async fn proxy_chat_to_node(
     }
     builder = builder.header("x-agentgate-node", target.id.clone());
 
-    // Stream passthrough (SSE-safe): forward bytes without buffering full response.
-    use futures_util::StreamExt;
-    let stream = resp.bytes_stream().map(|chunk| {
-        chunk
-            .map(|b| axum::body::Bytes::from(b.to_vec()))
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
-    });
-    let body = axum::body::Body::from_stream(stream);
-    builder.body(body).map_err(|e| AppError::ProviderError(format!("cluster proxy body build failed: {e}")))
+    if is_stream {
+        // Pre-commit buffer: inspect initial stream chunks before committing to client.
+        // If a quota/provider error pattern is detected before any meaningful bytes,
+        // return Err(ProviderError) so master loop excludes node and retries elsewhere.
+        use futures_util::StreamExt;
+        const BUFFER_CAP: usize = 16 * 1024;
+        const TIMEOUT_SECS: u64 = 30;
+        let mut buf: Vec<u8> = Vec::with_capacity(BUFFER_CAP);
+        let mut stream = resp.bytes_stream();
+        let mut found_meaningful = false;
+        // Total buffer deadline (not per-chunk): keepalives must not
+        // hold the client hostage indefinitely.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+
+        // Pull initial chunks until meaningful event, quota error, cap, or deadline.
+        while buf.len() < BUFFER_CAP {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(event="cluster.stream.prefix_timeout", node_id=%target.id, "stream prefix deadline reached, falling back to passthrough");
+                break;
+            }
+            let chunk = tokio::time::timeout(remaining, stream.next()).await;
+            match chunk {
+                Ok(Some(Ok(bytes))) => {
+                    buf.extend_from_slice(&bytes);
+                    match classify_stream_prefix(&buf) {
+                        StreamPrefix::QuotaError => {
+                            // Quota error before any meaningful flush -> retry elsewhere.
+                            return Err(AppError::ProviderError(format!(
+                                "quota error detected in stream prefix from node {}",
+                                target.id
+                            )));
+                        }
+                        StreamPrefix::Meaningful => {
+                            found_meaningful = true;
+                            break;
+                        }
+                        StreamPrefix::KeepaliveOnly => continue,
+                    }
+                }
+                Ok(Some(Err(e))) => {
+                    // Stream error mid-prefix: fall back to passthrough with buffered bytes.
+                    tracing::warn!(event="cluster.stream.prefix_error", node_id=%target.id, error=%e, "stream prefix read error, falling back to passthrough");
+                    break;
+                }
+                Ok(None) => {
+                    // Stream ended during prefix phase (empty body).
+                    break;
+                }
+                Err(_timeout) => {
+                    // Timeout -> fall back to passthrough with whatever buffered.
+                    tracing::warn!(event="cluster.stream.prefix_timeout", node_id=%target.id, "stream prefix timeout, falling back to passthrough");
+                    break;
+                }
+            }
+        }
+
+        if found_meaningful {
+            // Flush buffered bytes then chain the rest of the stream unchanged.
+            let buffered = axum::body::Body::from_stream(futures_util::stream::once(async move {
+                Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(&buf))
+            }).chain(stream.map(|chunk| {
+                chunk.map(|b| axum::body::Bytes::from(b.to_vec()))
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            })));
+            return builder.body(buffered).map_err(|e| AppError::ProviderError(format!("cluster proxy body build failed: {e}")));
+        }
+
+        // Timeout or cap reached without meaningful event -> passthrough buffered + rest (today's behavior).
+        let body = axum::body::Body::from_stream(futures_util::stream::once(async move {
+            Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(&buf))
+        }).chain(stream.map(|chunk| {
+            chunk.map(|b| axum::body::Bytes::from(b.to_vec()))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+        })));
+        builder.body(body).map_err(|e| AppError::ProviderError(format!("cluster proxy body build failed: {e}")))
+    } else {
+        // Non-stream passthrough unchanged.
+        use futures_util::StreamExt;
+        let stream = resp.bytes_stream().map(|chunk| {
+            chunk
+                .map(|b| axum::body::Bytes::from(b.to_vec()))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+        });
+        let body = axum::body::Body::from_stream(stream);
+        builder.body(body).map_err(|e| AppError::ProviderError(format!("cluster proxy body build failed: {e}")))
+    }
 }

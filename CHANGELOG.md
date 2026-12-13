@@ -1,5 +1,28 @@
 # Changelog — AgentGate
 
+## 0.3.65 — 2026-12-14
+
+### Routing failover hardening + raw tool-echo recovery
+- Master proxy now buffers the prefix of streamed worker responses
+  (16 KB / 30 s total deadline, keepalives do not count as meaningful):
+  a quota/provider error detected before any meaningful byte was
+  flushed to the client is returned as a pre-commit failure so the
+  master retries the same model on another node, then falls through
+  to the master HTTP 9router failover. Meaningful content flushes the
+  buffer once and chains the rest of the stream unchanged.
+- Master attempt bound now follows the registered node count
+  (min 3) instead of a fixed 3, so a fourth healthy node is tried
+  before changing models.
+- Sticky sessions pointing at a node are reset when that node reports
+  a model-disabled notice, so the next request re-pins to a healthy
+  node instead of burning its first attempt on the quota-dead one.
+- Parser recovery: free-model text shaped like `Name({...})` whose
+  name resolves to a registered/builtin tool is converted into a
+  structured `tool_calls` event instead of leaking as raw content;
+  the stateless scrub backstop gained the same function-call shape.
+- Verified on Windows and WSL-Linux (check --all-targets + 171 lib
+  tests) before tagging.
+
 ## 0.3.64 — 2026-12-12
 
 ### P0 token reduction: history window + tool cap on HTTP paths

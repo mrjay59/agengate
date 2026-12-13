@@ -17,6 +17,7 @@ pub mod keystore;
 pub mod admin;
 pub mod transport;
 pub mod cluster;
+pub mod stream_utils;
 
 pub type Result<T> = anyhow::Result<T>;
 

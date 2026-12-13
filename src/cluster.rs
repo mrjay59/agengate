@@ -284,6 +284,11 @@ impl ClusterRegistry {
         }
     }
 
+    /// Registered node count (master attempt-loop bound helper).
+    pub async fn node_count(&self) -> usize {
+        self.nodes.read().await.len()
+    }
+
     pub async fn list_nodes(&self) -> Vec<NodeRecord> {
         let mut nodes = self.nodes.write().await;
         let now = now_ms();
@@ -401,6 +406,7 @@ impl ClusterRegistry {
                     source: notice.reason.clone(),
                 });
             }
+            self.reset_sticky_for_node_model(&origin_id, &notice.model).await;
         }
         changed
     }
@@ -424,6 +430,22 @@ impl ClusterRegistry {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub async fn reset_sticky_for_node_model(&self, node_id: &str, model: &str) {
+        let model_key = normalize_model_key(model);
+        self.sticky.write().await.retain(|_session_id, n_id| {
+            if n_id == node_id {
+                // Additionally check if the model associated with this session is the one disabled.
+                // This is a best-effort check as session_id->model mapping isn't directly stored here.
+                // For now, clear sticky if node_id matches.
+                // A more robust solution would store model per session in the sticky map.
+                tracing::info!(event="cluster.sticky.reset", session_id=_session_id, node_id=n_id, model=%model, "resetting sticky session due to node model disable");
+                false // Remove the entry
+            } else {
+                true // Keep the entry
+            }
+        });
     }
 
     pub async fn list_disabled_models(&self) -> Vec<ModelDisabledNotice> {
