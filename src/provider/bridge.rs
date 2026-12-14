@@ -21,6 +21,15 @@ use crate::bridge::ContinuationOutput;
 /// ours. Callers still `child.kill()` the direct child unconditionally, so
 /// skipping the group signal only risks leftover grandchildren, never a
 /// self-kill.
+///
+/// FIX-PROCPGS-KILL-PARSE (0.3.69): the signal is sent with libc::kill
+/// directly, NOT by shelling out to /usr/bin/kill. Root cause of the node5
+/// restart flap (strace-verified 2026-12-14): procps-ng 3.3.17 `kill`
+/// mis-parses `kill -TERM -<pgid>` and issues kill(0, SIGTERM) — signaling
+/// the caller's whole process group, which includes agentgate itself
+/// (the kill child inherits agentgate's pgid). Every session close thus
+/// SIGTERMed the gateway ~2ms after the group-kill. libc::kill(-pgid, sig)
+/// has no parser and cannot hit the wrong group.
 #[cfg(unix)]
 pub async fn kill_process_group_safely(pid: u32, sig: &str) {
     let my_pgid = unsafe { libc::getpgrp() };
@@ -36,10 +45,19 @@ pub async fn kill_process_group_safely(pid: u32, sig: &str) {
         );
         return;
     }
-    let _ = tokio::process::Command::new("kill")
-        .args([&format!("-{sig}"), &format!("-{pid}")])
-        .output()
-        .await;
+    let signo = if sig == "KILL" { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: target_pgid verified above to be the child's own group and
+    // never ours; negative pid targets exactly that group.
+    let rc = unsafe { libc::kill(-target_pgid, signo) };
+    if rc != 0 {
+        warn!(
+            target: "bridge.pgid_guard",
+            child_pid = pid,
+            sig,
+            errno = std::io::Error::last_os_error().raw_os_error(),
+            "process-group kill failed; direct child kill still applies"
+        );
+    }
 }
 
 #[cfg(not(unix))]
@@ -334,6 +352,44 @@ pub mod claude;
 pub mod ollama_cli;
 
 pub mod spike;
+
+#[cfg(all(test, unix))]
+mod pgid_guard_tests {
+    use super::kill_process_group_safely;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    /// Regression (0.3.69): group-kill must terminate the child's group
+    /// without signaling this (test) process. Exercises the libc::kill path
+    /// that replaced the external `kill -TERM -<pgid>` invocation, which
+    /// procps-ng 3.3.17 mis-parses into kill(0, SIGTERM).
+    #[tokio::test]
+    async fn group_kill_terms_child_group_not_self() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep in own pgid");
+        let pid = child.id();
+        // Give the child a moment to exec (and thus be its own pgid leader).
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        kill_process_group_safely(pid, "TERM").await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("try_wait") {
+                break s;
+            }
+            assert!(std::time::Instant::now() < deadline, "child did not exit");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "child should die by SIGTERM from the group kill"
+        );
+        // Reaching here at all proves the test process was not signaled.
+    }
+}
 
 pub mod shim;
 

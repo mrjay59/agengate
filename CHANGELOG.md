@@ -1,5 +1,24 @@
 # Changelog — AgentGate
 
+## 0.3.69 — 2026-12-14
+
+### Fix node5 restart flap: procps `kill` mis-parse self-SIGTERM
+- Root cause (strace-verified on node5): session close issued the
+  process-group kill by shelling out to `/usr/bin/kill -TERM -<pgid>`.
+  Debian 11's procps-ng 3.3.17 `kill` mis-parses the negative-pgid
+  argument and issues `kill(0, SIGTERM)` instead — signaling the
+  caller's whole process group. The `kill` child inherits agentgate's
+  pgid, so every bridge session close SIGTERMed the gateway itself
+  (~2ms after close; 30 restarts in 100 minutes under traffic, healed
+  only by systemd `Restart=always`). Asterisk (procps-ng 4.0.4) parses
+  correctly and never flapped.
+- `kill_process_group_safely` now signals via `libc::kill(-pgid, sig)`
+  directly (no external binary, no parser), keeping the existing
+  own-group-leader guard. The MCP orphan watchdog's unguarded
+  `kill -TERM -<pid>` site gets the same guarded libc treatment.
+  Regression test spawns a child in its own pgid and asserts the group
+  kill terms it without signaling the test process.
+
 ## 0.3.68 — 2026-12-14
 
 ### Portal dashboard backend + session-resume fix + quota error leak fix

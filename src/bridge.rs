@@ -1690,12 +1690,22 @@ impl BridgeServer {
                 );
 
                 if !dry_run {
-                    // Kill the process tree
-                    #[cfg(target_os = "linux")]
+                    // Kill the process tree. Use libc::kill directly: the
+                    // external `kill -TERM -<pid>` form is mis-parsed by
+                    // procps-ng 3.3.17 (Debian 11) into kill(0, SIGTERM),
+                    // signaling the caller's whole group — agentgate itself
+                    // (see kill_process_group_safely). Guarded: only group-
+                    // signal when the target leads its own group and it is
+                    // not ours; otherwise signal the pid directly.
+                    #[cfg(unix)]
                     {
-                        let _ = Command::new("kill")
-                            .args(["-TERM", &format!("-{}", pid)]) // negative PID = process group
-                            .output();
+                        let target_pgid = unsafe { libc::getpgid(pid as i32) };
+                        let my_pgid = unsafe { libc::getpgrp() };
+                        if target_pgid == pid as i32 && target_pgid > 0 && target_pgid != my_pgid {
+                            unsafe { libc::kill(-target_pgid, libc::SIGTERM) };
+                        } else {
+                            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                        }
                     }
                     #[cfg(target_os = "windows")]
                     {
