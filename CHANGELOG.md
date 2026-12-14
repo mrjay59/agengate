@@ -1,5 +1,36 @@
 # Changelog — AgentGate
 
+## 0.3.68 — 2026-12-14
+
+### Portal dashboard backend + session-resume fix + quota error leak fix
+- **Portal** (`/portal`, `/auth/login|logout|me`, SSE
+  `/internal/cluster/events`, update-all orchestrator
+  `POST /internal/cluster/update-all[/cancel]`): admin-key login with
+  bounded sessions (`ag_portal` cookie, 12h TTL, cap 128), cookie-or-cluster
+  auth with CSRF on cookie mutations, initial `node-snapshot` + routing
+  event hooks (`selected`/`retry`/`http-failover`/`precommit-reject`/
+  `quota-notice`). Update-all accepts the portal JSON format
+  `{version, artifacts:{platform: base64}}` and the raw-binary +
+  `x-update-version` format; sequential per-node push with cooperative
+  cancel; Windows nodes report `manual_action_required` (staged `.new`).
+- **Session resume actually engages**: `--session ses_…` resume was gated
+  on `keep_alive`, but one-shot `opencode run` children exit every turn, so
+  live clusters measured `resumed_cli=true` 0/216 turns. Capture is now
+  independent of `keep_alive`, stored with the model it was captured under
+  (bounded: 6h TTL, cap 512 with oldest-first eviction), and a quota
+  reroute only invalidates the stored session when the target model
+  differs — steady-state failover to the same target keeps resume.
+  Streaming capture now logs `bridge.cli_session.captured`.
+- **Quota-disabled errors no longer leak to clients**: forwarded streaming
+  requests for a model the node knows is quota-disabled now fail as HTTP
+  429 before any SSE bytes (previously an SSE error event raced the
+  master's pre-commit buffer behind the early role chunk and reached the
+  user). The master pre-commit classifier also treats the early
+  role-only chunk as keepalive, so in-stream quota errors are reliably
+  rejected and retried elsewhere.
+- Removed dead global pending-chain CLI-session registrations that stored
+  the agentgate session id (not `ses_…`) into a map nothing read.
+
 ## 0.3.67 — 2026-12-14
 
 ### Session longevity: capture CLI session id in the stdout reader

@@ -1,3 +1,4 @@
+﻿use serde_json::Value as JsonValue;
 use crate::config::ReasoningConfig;
 use crate::error::AppError;
 use crate::gateway::admin as admin_api;
@@ -7,9 +8,10 @@ use crate::reasoning::{
 };
 use crate::service::ServiceRegistry;
 use crate::stream_utils::{classify_stream_prefix, StreamPrefix};
+use crate::portal::is_csrf_ok;
 use crate::types::{
-    AddKeyRequest, AddMcpRequest, AddProviderRequest, ChatCompletionRequest,
-    ModelsResponse, ProxyRequest, AddSkillRequest, RuntimeContext,
+    AddKeyRequest, AddMcpRequest, AddProviderRequest, ChatCompletionRequest, ModelsResponse,
+    ProxyRequest, AddSkillRequest, RuntimeContext, UpdateAllRequest,
 };
 
 use std::sync::Arc;
@@ -47,6 +49,30 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         .route("/internal/cluster/rollback-binary", post(cluster_rollback_binary))
         .route("/internal/cluster/nodes/:id/update-binary", post(cluster_master_update_binary).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/internal/cluster/nodes/:id/rollback-binary", post(cluster_master_rollback_binary))
+        // Portal dashboard (§3–§7) — serves the embedded single-file SPA and
+        // the session/SSE/update-all endpoints it talks to.
+        .route("/portal", get(portal_index))
+        .route("/portal/*path", get(portal_index))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
+        .route("/auth/me", get(auth_me))
+        .route("/internal/cluster/events", get(cluster_events_sse))
+        .route(
+            "/internal/cluster/update-all",
+            post(cluster_master_update_all)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route(
+            "/internal/cluster/nodes/update-all",
+            post(cluster_master_update_all)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route(
+            "/admin/portal/update-all",
+            post(cluster_master_update_all)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route("/internal/cluster/update-all/cancel", post(cluster_master_update_all_cancel))
         // Admin management plane (spec §8.2). All routes require admin scope
         // and return redacted payloads; see gateway::admin::authorize.
         .route("/admin/providers", get(admin_api::list_providers).post(admin_api::add_provider))
@@ -450,6 +476,7 @@ async fn chat_completions(
                 can_execute: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 mode: Some("master".into()),
+                platform: Some(std::env::consts::OS.to_string()),
                 disabled_models: None,
             }).await;
         }
@@ -464,6 +491,7 @@ async fn chat_completions(
                 can_execute: true,
                 version: None,
                 mode: Some("node".into()),
+                platform: n.platform.clone(),
                 disabled_models: None,
             }).await;
         }
@@ -484,17 +512,42 @@ async fn chat_completions(
             }
             registry.cluster.mark_inflight(&target.id, 1).await;
             if first_tried.is_none() { first_tried = Some(target.clone()); }
+            crate::portal::emit_cluster_event(serde_json::json!({
+                "event": "selected",
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "node_id": target.id,
+                "target": target.id,
+                "model": request.model,
+                "session_id": request.session_id,
+                "inflight": target.inflight,
+            }));
             let res = proxy_chat_to_node(&registry, &headers, &request, &target, false).await;
             registry.cluster.mark_inflight(&target.id, -1).await;
             match &res {
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
                     tracing::warn!(event="cluster.proxy.failover", node_id=%target.id, status=%resp.status().as_u16(), "node busy/error; retrying on another node");
+                    crate::portal::emit_cluster_event(serde_json::json!({
+                        "event": "retry",
+                        "ts": chrono::Utc::now().to_rfc3339(),
+                        "node_id": target.id,
+                        "target": target.id,
+                        "model": request.model,
+                        "status": resp.status().as_u16(),
+                    }));
                     exclude.push(target.id.clone());
                     final_res = Some(res);
                     continue;
                 }
                 Err(e) => {
                     tracing::warn!(event="cluster.proxy.error", node_id=%target.id, error=%e.to_string(), "retrying on another node");
+                    crate::portal::emit_cluster_event(serde_json::json!({
+                        "event": "retry",
+                        "ts": chrono::Utc::now().to_rfc3339(),
+                        "node_id": target.id,
+                        "target": target.id,
+                        "model": request.model,
+                        "error": e.to_string(),
+                    }));
                     exclude.push(target.id.clone());
                     final_res = Some(res);
                     continue;
@@ -528,9 +581,19 @@ async fn chat_completions(
                     original_model = %request.model,
                     "all nodes exhausted for original model; master executes HTTP failover"
                 );
+                let original_for_event = request.model.clone();
                 request.model = gw_model;
                 request.provider = Some(pid);
                 master_http_fallthrough = true;
+                crate::portal::emit_cluster_event(serde_json::json!({
+                    "event": "http-failover",
+                    "ts": chrono::Utc::now().to_rfc3339(),
+                    "node_id": cfg.cluster.master.self_node_id,
+                    "target": cfg.cluster.master.self_node_id,
+                    "from_model": original_for_event,
+                    "model": request.model.clone(),
+                    "reason": "all nodes exhausted",
+                }));
             }
         }
 
@@ -550,17 +613,45 @@ async fn chat_completions(
                 continue;
             }
             registry.cluster.mark_inflight(&target.id, 1).await;
+            crate::portal::emit_cluster_event(serde_json::json!({
+                "event": "selected",
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "node_id": target.id,
+                "target": target.id,
+                "model": req.model,
+                "session_id": req.session_id,
+                "failover": true,
+                "inflight": target.inflight,
+            }));
             let res = proxy_chat_to_node(&registry, &headers, &req, &target, false).await;
             registry.cluster.mark_inflight(&target.id, -1).await;
             match &res {
                 Ok(resp) if resp.status().is_server_error() || resp.status().as_u16() == 429 => {
                     tracing::warn!(event="cluster.proxy.failover", node_id=%target.id, status=%resp.status().as_u16(), original_model=%original_model, failover_model=%req.model, "free-forever node busy/error; retrying on another node");
+                    crate::portal::emit_cluster_event(serde_json::json!({
+                        "event": "retry",
+                        "ts": chrono::Utc::now().to_rfc3339(),
+                        "node_id": target.id,
+                        "target": target.id,
+                        "model": req.model,
+                        "status": resp.status().as_u16(),
+                        "failover": true,
+                    }));
                     exclude_free.push(target.id.clone());
                     final_res = Some(res);
                     continue;
                 }
                 Err(e) => {
                     tracing::warn!(event="cluster.proxy.error", node_id=%target.id, error=%e.to_string(), original_model=%original_model, failover_model=%req.model, "free-forever retrying on another node");
+                    crate::portal::emit_cluster_event(serde_json::json!({
+                        "event": "retry",
+                        "ts": chrono::Utc::now().to_rfc3339(),
+                        "node_id": target.id,
+                        "target": target.id,
+                        "model": req.model,
+                        "error": e.to_string(),
+                        "failover": true,
+                    }));
                     exclude_free.push(target.id.clone());
                     final_res = Some(res);
                     continue;
@@ -771,6 +862,29 @@ async fn chat_completions(
         "resume" | "replay" => Some(mode),
         _ => None,
     };
+
+    // FIX-QUOTA-FORWARDED-STREAM: a forwarded streaming request for a model
+    // this node already knows is quota-disabled must fail as HTTP 429 BEFORE
+    // any SSE bytes are emitted. Surfacing it as an SSE error event raced
+    // the master's pre-commit buffer (the early role chunk looks meaningful
+    // first) and leaked `quota-disabled` errors to the client. The master
+    // treats 429 like other node failures: exclude this node and retry.
+    if is_stream
+        && provider_id == "opencode"
+        && request.agentgate_from_cluster
+        && !request.agentgate_allow_local_failover
+        && registry.is_model_quota_disabled(&provider_id, &request.model).await
+    {
+        crate::metrics::init_metrics().record_error("quota_disabled", "forwarded_stream_guard");
+        return Err(AppError::QuotaExceeded {
+            reason: format!(
+                "model '{}' (provider {}) is quota-disabled and no healthy alternative available",
+                request.model, provider_id
+            ),
+            scope: "provider:model".to_string(),
+            reset_at: None,
+        });
+    }
 
     if is_stream {
         let (tx, rx) = mpsc::channel::<Result<axum::response::sse::Event, axum::Error>>(128);
@@ -2312,6 +2426,393 @@ fn cluster_auth_ok(headers: &HeaderMap, cfg: &crate::config::Config) -> bool {
     (!join.is_empty() && token == join) || (!node.is_empty() && token == node)
 }
 
+fn portal_or_cluster_auth_ok(headers: &HeaderMap, cfg: &crate::config::Config) -> (bool, bool) {
+    // Returns (authed, needs_csrf)
+    if let Some(session_data) = crate::portal::get_session_data_from_headers(headers) {
+        if session_data.scopes.iter().any(|s| s == "admin" || s == "*") {
+            return (true, true);
+        }
+    }
+    if cluster_auth_ok(headers, cfg) {
+        return (true, false);
+    }
+    (false, false)
+}
+
+fn auth_update_all(headers: &HeaderMap, cfg: &crate::config::Config) -> Result<(), AppError> {
+    let (ok, needs_csrf) = portal_or_cluster_auth_ok(headers, cfg);
+    if !ok {
+        return Err(AppError::Unauthorized);
+    }
+    if needs_csrf && !is_csrf_ok(headers) {
+        return Err(AppError::Forbidden("Invalid CSRF token".to_string()));
+    }
+    Ok(())
+}
+
+// ── Portal dashboard handlers (§3–§7) ────────────────────────────────────────
+
+/// Serve the embedded single-file portal SPA (see web/portal.html).
+async fn portal_index() -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::response::Html(include_str!("../web/portal.html")),
+    )
+}
+
+fn portal_request_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+/// POST /auth/login — exchange an admin API key for a bounded portal session.
+async fn auth_login(
+    State(_registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    Json(body): Json<JsonValue>,
+) -> Result<impl IntoResponse, AppError> {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body_key = body.get("api_key").and_then(|v| v.as_str()).map(str::trim);
+    let token = bearer.or(body_key).unwrap_or("");
+    if token.is_empty() || !crate::portal::validate_login_token(token) {
+        return Err(AppError::Unauthorized);
+    }
+    let session_id = crate::portal::new_session(token.to_string());
+    let cookie = crate::portal::set_portal_cookie(&session_id, portal_request_is_https(&headers));
+    let mode = crate::portal::auth_mode_string(&crate::portal::auth_mode_for_token(token)).to_string();
+    Ok((
+        [(axum::http::header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({"ok": true, "auth_mode": mode})),
+    ))
+}
+
+/// POST /auth/logout — drop the server-side session and clear the cookie.
+async fn auth_logout(headers: HeaderMap) -> impl IntoResponse {
+    if let Some(sid) = crate::portal::portal_session_id_from_headers(&headers) {
+        crate::portal::delete_session(&sid);
+    }
+    (
+        [(axum::http::header::SET_COOKIE, crate::portal::delete_portal_cookie(portal_request_is_https(&headers)))],
+        Json(serde_json::json!({"ok": true})),
+    )
+}
+
+/// GET /auth/me — session summary for the portal UI.
+async fn auth_me(headers: HeaderMap) -> Result<Json<serde_json::Value>, AppError> {
+    let session = crate::portal::get_session_data_from_headers(&headers).ok_or(AppError::Unauthorized)?;
+    Ok(Json(serde_json::json!({
+        "session_id": session.session_id,
+        "auth_mode": crate::portal::auth_mode_string(&session.auth_mode),
+        "scopes": session.scopes,
+        "expires_at": session.expires_at,
+    })))
+}
+
+/// GET /internal/cluster/events — SSE feed for the animated traffic view.
+/// Sends a `node-snapshot` immediately, then routing/update events, with a
+/// keep-alive comment every 15s so proxies do not idle out the connection.
+async fn cluster_events_sse(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<axum::response::sse::Event, axum::Error>>>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    let (authed, _csrf) = portal_or_cluster_auth_ok(&headers, &cfg);
+    if !authed {
+        return Err(AppError::Unauthorized);
+    }
+    let nodes = registry.cluster.list_nodes().await;
+    let snapshot = serde_json::json!({
+        "event": "node-snapshot",
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "nodes": nodes,
+    });
+    let mut rx = crate::portal::subscribe_events();
+    let stream = async_stream::stream! {
+        // All frames are sent as default `message` events with the frame kind
+        // inside the JSON payload (`event`), so a plain `EventSource.onmessage`
+        // handler receives every frame — named SSE events would never reach it.
+        yield Ok::<_, axum::Error>(
+            axum::response::sse::Event::default()
+                .json_data(snapshot)
+                .unwrap_or_else(|_| axum::response::sse::Event::default().comment("snapshot-serialize-failed")),
+        );
+        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+        keepalive.tick().await; // consume the immediate first tick
+        loop {
+            tokio::select! {
+                recv = rx.recv() => match recv {
+                    Ok(event) => {
+                        yield Ok(axum::response::sse::Event::default()
+                            .json_data(event)
+                            .unwrap_or_else(|_| axum::response::sse::Event::default().comment("event-serialize-failed")));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(lagged = n, "portal sse receiver lagged; asking client to resync");
+                        yield Ok(axum::response::sse::Event::default()
+                            .json_data(serde_json::json!({
+                                "event": "resync",
+                                "ts": chrono::Utc::now().to_rfc3339(),
+                            }))
+                            .unwrap_or_else(|_| axum::response::sse::Event::default().comment("resync-serialize-failed")));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = keepalive.tick() => {
+                    yield Ok(axum::response::sse::Event::default().comment("keep-alive"));
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream))
+}
+
+fn pick_artifact<'a>(
+    artifacts: &'a std::collections::HashMap<String, String>,
+    platform: &str,
+) -> Option<&'a String> {
+    let p = platform.to_ascii_lowercase();
+    let want = if p.contains("win") { "win" } else { "linux" };
+    // Prefer exact-ish keys (`windows_x64`, `linux-x86_64`), fall back to a
+    // bare platform key (`windows`, `linux`).
+    artifacts
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase().contains(want))
+        .map(|(_, v)| v)
+}
+
+/// Master-side orchestration for "update all nodes" (§7).
+///
+/// Accepts both wire formats:
+///   * JSON `{version, artifacts:{platform: base64}}` (portal one-click
+///     update: per-platform artifact so Windows gets the .exe)
+///   * raw binary body + `x-update-version`/`x-update-sha256` headers
+///     (scripted pushes, one binary for every node)
+///
+/// Runs sequentially in the background; progress streams over
+/// `GET /internal/cluster/events` as `update.progress` / `update.done`.
+async fn cluster_master_update_all(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError(
+            "update-all accepted only on master".to_string(),
+        ));
+    }
+    auth_update_all(&headers, &cfg)?;
+
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("json"))
+        .unwrap_or_else(|| body.first() == Some(&b'{'));
+
+    let (run_version, artifacts, raw_binary) = if is_json {
+        let req: UpdateAllRequest = serde_json::from_slice(&body)
+            .map_err(|e| AppError::BadRequest(format!("invalid update-all JSON: {e}")))?;
+        let version = req.version.trim().to_string();
+        if version.is_empty() {
+            return Err(AppError::BadRequest("missing version".to_string()));
+        }
+        let artifacts = req.artifacts.unwrap_or_default();
+        if artifacts.is_empty() {
+            return Err(AppError::BadRequest("artifacts map is empty".to_string()));
+        }
+        (version, artifacts, None)
+    } else {
+        let version = headers
+            .get("x-update-version")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if version.is_empty() {
+            return Err(AppError::BadRequest(
+                "missing x-update-version header".to_string(),
+            ));
+        }
+        if body.is_empty() {
+            return Err(AppError::BadRequest("empty binary body".to_string()));
+        }
+        (version, std::collections::HashMap::new(), Some(body))
+    };
+
+    let all = registry.cluster.list_nodes().await;
+    let targets: Vec<crate::cluster::NodeRecord> = all
+        .into_iter()
+        .filter(|n| n.id != cfg.cluster.node_id && n.id != cfg.cluster.master.self_node_id)
+        .collect();
+    if targets.is_empty() {
+        return Err(AppError::BadRequest("no eligible nodes to update".to_string()));
+    }
+    let total = targets.len();
+    let registry_clone = registry.clone();
+    let cfg_clone = cfg.clone();
+    crate::portal::reset_update_all_cancel();
+    let task_version = run_version.clone();
+    tokio::spawn(async move {
+        for (i, node) in targets.iter().enumerate() {
+            let idx = i + 1;
+            let done_progress = idx as f32 / total.max(1) as f32;
+            let start_progress = (idx - 1) as f32 / total.max(1) as f32;
+            let emit = |state: String, p: f32| {
+                crate::portal::emit_update_progress(&crate::portal::UpdateProgress {
+                    run_version: task_version.clone(),
+                    node_id: node.id.clone(),
+                    index: idx,
+                    total,
+                    state,
+                    progress: p,
+                });
+            };
+            if crate::portal::is_update_all_cancelled() {
+                emit("cancelled".to_string(), start_progress);
+                continue;
+            }
+            if node.version.as_deref() == Some(task_version.as_str()) {
+                emit("skipped".to_string(), done_progress);
+                continue;
+            }
+            let bytes = if let Some(raw) = &raw_binary {
+                Some(raw.to_vec())
+            } else {
+                let platform = node
+                    .platform
+                    .clone()
+                    .unwrap_or_else(|| std::env::consts::OS.to_string());
+                match pick_artifact(&artifacts, &platform) {
+                    Some(b64) => {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64.trim())
+                            .ok()
+                            .filter(|b| !b.is_empty())
+                    }
+                    None => None,
+                }
+            };
+            let Some(bytes) = bytes else {
+                let platform = node.platform.clone().unwrap_or_default();
+                emit(
+                    format!("failed: no usable artifact for platform {platform}"),
+                    done_progress,
+                );
+                continue;
+            };
+            emit("draining".to_string(), start_progress);
+            match master_push_one(&registry_clone, &cfg_clone, &node.id, &task_version, bytes).await {
+                Ok((state, msg)) => {
+                    info!(event = "cluster.update_all.node", node_id = %node.id, state = %state, message = %msg, "update-all node finished");
+                    emit(state, done_progress);
+                }
+                Err(e) => emit(format!("failed: {e}"), done_progress),
+            }
+        }
+        crate::portal::emit_cluster_event(serde_json::json!({
+            "event": "update.done",
+            "ts": chrono::Utc::now().to_rfc3339(),
+            "run_version": task_version,
+            "total": total,
+        }));
+    });
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "update-all initiated",
+        "run_version": run_version,
+        "total_nodes": total,
+    })))
+}
+
+/// POST /internal/cluster/update-all/cancel — cooperative cancel between nodes.
+async fn cluster_master_update_all_cancel(
+    State(registry): State<Arc<ServiceRegistry>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cfg = registry.config.read().await.clone();
+    if cfg.cluster.mode != "master" {
+        return Err(AppError::ProviderError("update-all cancel accepted only on master".to_string()));
+    }
+    auth_update_all(&headers, &cfg)?;
+    crate::portal::cancel_update_all();
+    Ok(Json(serde_json::json!({"ok": true, "cancelled": true})))
+}
+
+/// Push one node's binary and wait for it to come back on `version`.
+/// Returns (state, message): state is "ok" or "manual_action_required"
+/// (Windows staging `.new` needs an operator/launcher swap + restart).
+async fn master_push_one(
+    registry: &Arc<ServiceRegistry>,
+    cfg: &crate::config::Config,
+    node_id: &str,
+    version: &str,
+    bytes: Vec<u8>,
+) -> Result<(String, String), String> {
+    let sha = crate::cluster::sha256_hex(&bytes);
+    let before = cluster_drain_wait_idle(registry, node_id, 120)
+        .await
+        .map_err(|e| format!("drain failed: {e}"))?;
+    let is_windows = before
+        .platform
+        .as_deref()
+        .map(|p| p.to_ascii_lowercase().contains("win"))
+        .unwrap_or(false);
+    let token = crate::cluster::cluster_bearer_token(cfg);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| format!("update client error: {e}"))?;
+    let mut rb = client
+        .post(format!("{}/internal/cluster/update-binary", before.url.trim_end_matches('/')))
+        .header("x-update-version", version)
+        .header("x-update-sha256", &sha)
+        .body(reqwest::Body::from(bytes));
+    if let Some(t) = &token {
+        rb = rb.bearer_auth(t);
+    }
+    match rb.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            registry.cluster.set_drained(node_id, false).await;
+            return Err(format!("node rejected update: HTTP {st} {}", txt.chars().take(300).collect::<String>()));
+        }
+        Err(e) => {
+            registry.cluster.set_drained(node_id, false).await;
+            return Err(format!("update call failed: {e}; node undrained"));
+        }
+    }
+    if is_windows {
+        registry.cluster.set_drained(node_id, false).await;
+        return Ok((
+            "manual_action_required".to_string(),
+            "binary staged as <exe>.new; swap it and restart the NSSM service".to_string(),
+        ));
+    }
+    match cluster_wait_node_version(registry, node_id, |v| v == Some(version), 90).await {
+        Some(rec) => {
+            registry.cluster.set_drained(node_id, false).await;
+            info!(event="cluster.node.binary_updated", node_id=%node_id, version=?rec.version, "node rejoined with new version; undrained");
+            Ok(("ok".to_string(), format!("node rejoined on {}", rec.version.unwrap_or_default())))
+        }
+        None => {
+            registry.cluster.set_drained(node_id, false).await;
+            Err(format!("node did not rejoin on {version} within 90s"))
+        }
+    }
+}
+
 async fn cluster_join(
     State(registry): State<Arc<ServiceRegistry>>,
     headers: HeaderMap,
@@ -2360,9 +2861,11 @@ async fn cluster_nodes(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let cfg = registry.config.read().await.clone();
-    if cfg.cluster.mode == "master" && !cluster_auth_ok(&headers, &cfg) {
-        // allow local visibility when no token configured; cluster_auth_ok already handles that
-        return Err(AppError::ProviderError("unauthorized".to_string()));
+    if cfg.cluster.mode == "master" {
+        let (authed, _csrf) = portal_or_cluster_auth_ok(&headers, &cfg);
+        if !authed {
+            return Err(AppError::Unauthorized);
+        }
     }
     let nodes = registry.cluster.list_nodes().await;
     Ok(Json(serde_json::json!({"mode": cfg.cluster.mode, "node_id": cfg.cluster.node_id, "nodes": nodes})))
@@ -2377,9 +2880,7 @@ async fn cluster_drain_node(
     if cfg.cluster.mode != "master" {
         return Err(AppError::ProviderError("cluster drain accepted only on master".to_string()));
     }
-    if !cluster_auth_ok(&headers, &cfg) {
-        return Err(AppError::ProviderError("unauthorized".to_string()));
-    }
+    auth_update_all(&headers, &cfg)?;
     let ok = registry.cluster.set_drained(&id, true).await;
     if !ok { return Err(AppError::ProviderError("unknown node".to_string())); }
     info!(event="cluster.node.drained", node_id=%id);
@@ -2395,9 +2896,7 @@ async fn cluster_enable_node(
     if cfg.cluster.mode != "master" {
         return Err(AppError::ProviderError("cluster enable accepted only on master".to_string()));
     }
-    if !cluster_auth_ok(&headers, &cfg) {
-        return Err(AppError::ProviderError("unauthorized".to_string()));
-    }
+    auth_update_all(&headers, &cfg)?;
     let ok = registry.cluster.set_drained(&id, false).await;
     if !ok { return Err(AppError::ProviderError("unknown node".to_string())); }
     info!(event="cluster.node.enabled", node_id=%id);
@@ -2578,9 +3077,7 @@ fn cluster_master_gate(
     if cfg.cluster.mode != "master" {
         return Err(AppError::ProviderError("cluster binary update accepted only on master".to_string()));
     }
-    if !cluster_auth_ok(headers, cfg) {
-        return Err(AppError::Unauthorized);
-    }
+    auth_update_all(headers, cfg)?;
     if id == cfg.cluster.node_id || id == cfg.cluster.master.self_node_id {
         return Err(AppError::BadRequest(
             "self-update via cluster is not supported; update the master binary directly and restart its service".to_string(),
@@ -2795,6 +3292,14 @@ async fn proxy_chat_to_node(
                     match classify_stream_prefix(&buf) {
                         StreamPrefix::QuotaError => {
                             // Quota error before any meaningful flush -> retry elsewhere.
+                            crate::portal::emit_cluster_event(serde_json::json!({
+                                "event": "precommit-reject",
+                                "ts": chrono::Utc::now().to_rfc3339(),
+                                "node_id": target.id,
+                                "target": target.id,
+                                "model": request.model,
+                                "reason": "quota error in stream prefix",
+                            }));
                             return Err(AppError::ProviderError(format!(
                                 "quota error detected in stream prefix from node {}",
                                 target.id

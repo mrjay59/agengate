@@ -1846,10 +1846,13 @@ pub struct BridgeCliProvider {
     /// Parsed keep_alive duration (default 600s when config uses a boolean).
     keep_alive_ttl: std::time::Duration,
     /// Cache of OpenCode CLI conversation session ids (e.g. `ses_...`) captured
-    /// from CLI events, keyed by the agentgate session id. Used to resume the
-    /// same CLI conversation via `--session` on the next spawn (cross-turn
-    /// session reuse for keep_alive flows).
-    persistent_opencode_sessions: Arc<RwLock<HashMap<String, String>>>,
+    /// from CLI events, keyed by the agentgate session id. Value is
+    /// `(cli_session_id, model, stored_at)`. Used to resume the same CLI
+    /// conversation via `--session` on the next spawn. Deliberately NOT tied
+    /// to `keep_alive`: the `opencode run` child is one-shot and exits after
+    /// each turn, so process reuse rarely applies, while `--session` resume
+    /// only needs the id. Bounded by cap + TTL in `remember_opencode_session`.
+    persistent_opencode_sessions: Arc<RwLock<HashMap<String, (String, String, std::time::Instant)>>>,
     /// Limits for prompt rendering
     max_prompt_chars: usize,
     max_result_bytes: usize,
@@ -2060,31 +2063,53 @@ impl BridgeCliProvider {
     }
 
     /// Look up a previously captured OpenCode CLI conversation session id
-    /// (e.g. `ses_...`) for an agentgate session key. Used to resume the same
-    /// CLI conversation via `--session` on the next spawn (cross-turn reuse).
-    async fn stored_opencode_session(&self, agentgate_session_id: &str) -> Option<String> {
-        self.persistent_opencode_sessions
-            .read()
-            .await
-            .get(agentgate_session_id)
-            .cloned()
+    /// (e.g. `ses_...`) for an agentgate session key, but only when it was
+    /// captured under the same model that is about to run. A session captured
+    /// under a different model must never be resumed (context/model mismatch
+    /// after reroute); such entries, and TTL-expired ones, are evicted here.
+    async fn stored_opencode_session_for_model(&self, agentgate_session_id: &str, model: &str) -> Option<String> {
+        const CLI_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+        let mut sessions = self.persistent_opencode_sessions.write().await;
+        let evict = match sessions.get(agentgate_session_id) {
+            Some((_, stored_model, stored_at)) => {
+                stored_at.elapsed() >= CLI_SESSION_TTL
+                    || !stored_model.eq_ignore_ascii_case(model.trim())
+            }
+            None => return None,
+        };
+        if evict {
+            sessions.remove(agentgate_session_id);
+            return None;
+        }
+        sessions.get(agentgate_session_id).map(|(sid, _, _)| sid.clone())
     }
 
-    /// Remember (or clear) the captured OpenCode CLI conversation session id for
-    /// an agentgate session key after a turn completes.
-    async fn remember_opencode_session(&self, agentgate_session_id: &str, opencode_session_id: Option<String>) {
+    /// Remember (or clear) the captured OpenCode CLI conversation session id
+    /// for an agentgate session key after a turn completes. The map is
+    /// bounded: expired entries are swept on insert and the oldest entry is
+    /// evicted at capacity, so long-lived nodes cannot leak memory here.
+    async fn remember_opencode_session(&self, agentgate_session_id: &str, opencode_session_id: Option<String>, model: &str) {
+        const MAX_STORED_CLI_SESSIONS: usize = 512;
+        const CLI_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+        let mut sessions = self.persistent_opencode_sessions.write().await;
         match opencode_session_id {
             Some(sid) if !sid.trim().is_empty() => {
-                self.persistent_opencode_sessions
-                    .write()
-                    .await
-                    .insert(agentgate_session_id.to_string(), sid);
+                sessions.retain(|_, (_, _, stored_at)| stored_at.elapsed() < CLI_SESSION_TTL);
+                while sessions.len() >= MAX_STORED_CLI_SESSIONS {
+                    let oldest = sessions
+                        .iter()
+                        .min_by_key(|(_, (_, _, stored_at))| *stored_at)
+                        .map(|(k, _)| k.clone());
+                    let Some(key) = oldest else { break };
+                    sessions.remove(&key);
+                }
+                sessions.insert(
+                    agentgate_session_id.to_string(),
+                    (sid, model.trim().to_string(), std::time::Instant::now()),
+                );
             }
             _ => {
-                self.persistent_opencode_sessions
-                    .write()
-                    .await
-                    .remove(agentgate_session_id);
+                sessions.remove(agentgate_session_id);
             }
         }
     }
@@ -2443,19 +2468,21 @@ impl CliProvider for BridgeCliProvider {
             tracing::info!(target: "bridge.cli", bridge_port = bridge_port, "Using bridge port");
 
             // FIX-SESSION: resume the captured OpenCode CLI conversation session
-            // (e.g. `ses_...`) when one was remembered for this agentgate session.
-            // On model reroute/quota failover, force a fresh CLI session to avoid model/context mismatch.
+            // (e.g. `ses_...`) when one was remembered for this agentgate session
+            // under the SAME model. `agentgate_force_fresh_cli_session` (set on
+            // quota reroute) only invalidates a stored session captured under a
+            // different model; a reroute that lands on the same target model as
+            // the previous turn (steady-state free-forever failover) keeps resume.
             let force_fresh_cli = request.agentgate_force_fresh_cli_session;
+            let resume_cli_sid = self.stored_opencode_session_for_model(&session_id, model).await;
             if force_fresh_cli {
-                self.remember_opencode_session(&session_id, None).await;
                 clear_cli_session_for_chain(&session_id).await;
-                tracing::info!(event="bridge.cli_session.force_fresh", session_id=%session_id, model=%model, "Forced fresh CLI session (model reroute/quota failover)");
+                if resume_cli_sid.is_some() {
+                    tracing::info!(event="bridge.cli_session.resume_same_model", session_id=%session_id, model=%model, "Resuming CLI session despite force-fresh flag (stored under same model)");
+                } else {
+                    tracing::info!(event="bridge.cli_session.force_fresh", session_id=%session_id, model=%model, "Forced fresh CLI session (model reroute/quota failover)");
+                }
             }
-            let resume_cli_sid = if force_fresh_cli {
-                None
-            } else {
-                self.stored_opencode_session(&session_id).await
-            };
 
             // FIX-PROMPT-01: Client system prompt is forwarded clipped via render_conversation pin; do not add --system
             // System messages are skipped in render_conversation (see function)
@@ -2652,27 +2679,17 @@ impl CliProvider for BridgeCliProvider {
         };
 
         // FIX-SESSION: capture the CLI conversation session id (e.g. `ses_...`)
-        // reported by the adapter. Only for keep_alive flows (fresh sessions are transient).
+        // reported by the adapter and remember it (with the model it was
+        // captured under) for `--session` resume on the next turn. Not gated
+        // on keep_alive: process persistence and CLI-session resume are
+        // independent (one-shot `opencode run` children exit every turn).
         let captured_cli_sid = session.cli_session_id();
-        if keep_alive {
-            self.remember_opencode_session(&session_id, captured_cli_sid.clone()).await;
-        }
-
-        // NEW: store CLI conversation session id in the global chain map keyed
-        // by the request's agentgate session_id (used to pass --session to the
-        // CLI on subsequent turns of the same chain).
-        let chain_agentgate_sid = request.session_id.clone().unwrap_or_else(|| session_id.clone());
-        register_pending_cli_session(&chain_agentgate_sid, captured_cli_sid.clone()).await;
         if let Some(sid) = captured_cli_sid.as_ref() {
+            self.remember_opencode_session(&session_id, Some(sid.clone()), model).await;
             tracing::info!(event = "bridge.cli_session.captured", provider_id = %self.id,
                  session_id = %session_id, cli_session_id = %sid,
                  tool_calls = output.tool_calls.as_ref().is_some_and(|c| !c.is_empty()),
                  "Captured CLI conversation session id");
-        }
-        if !output.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) {
-            mark_bridge_cli_session_active(&chain_agentgate_sid).await;
-            tracing::info!(event = "bridge.cli_session.committed", provider_id = %self.id,
-                 session_id = %chain_agentgate_sid, "CLI session marked active for next turn");
         }
 
         // PR-S4: opencode continuation (capability-gated). If tool_calls returned and session can
@@ -2864,19 +2881,21 @@ impl CliProvider for BridgeCliProvider {
             tracing::info!(target: "bridge.cli", bridge_port = bridge_port, "Using bridge port");
 
             // FIX-SESSION: resume the captured OpenCode CLI conversation session
-            // (e.g. `ses_...`) when one was remembered for this agentgate session.
-            // On model reroute/quota failover, force a fresh CLI session to avoid model/context mismatch.
+            // (e.g. `ses_...`) when one was remembered for this agentgate session
+            // under the SAME model. `agentgate_force_fresh_cli_session` (set on
+            // quota reroute) only invalidates a stored session captured under a
+            // different model; a reroute that lands on the same target model as
+            // the previous turn (steady-state free-forever failover) keeps resume.
             let force_fresh_cli = request.agentgate_force_fresh_cli_session;
+            let resume_cli_sid = self.stored_opencode_session_for_model(&session_id, model).await;
             if force_fresh_cli {
-                self.remember_opencode_session(&session_id, None).await;
                 clear_cli_session_for_chain(&session_id).await;
-                tracing::info!(event="bridge.cli_session.force_fresh", session_id=%session_id, model=%model, "Forced fresh CLI session (model reroute/quota failover)");
+                if resume_cli_sid.is_some() {
+                    tracing::info!(event="bridge.cli_session.resume_same_model", session_id=%session_id, model=%model, "Resuming CLI session despite force-fresh flag (stored under same model)");
+                } else {
+                    tracing::info!(event="bridge.cli_session.force_fresh", session_id=%session_id, model=%model, "Forced fresh CLI session (model reroute/quota failover)");
+                }
             }
-            let resume_cli_sid = if force_fresh_cli {
-                None
-            } else {
-                self.stored_opencode_session(&session_id).await
-            };
 
             // FIX-PROMPT-01: Client system prompt is forwarded clipped via render_conversation pin; do not add --system
             // System messages are skipped in render_conversation (see function)
@@ -3291,12 +3310,18 @@ impl CliProvider for BridgeCliProvider {
         }.await;
 
         // FIX-SESSION-LONGEVITY: capture the CLI session id AFTER the
-        // stream consumed events. Capturing before the loop yielded None
-        // for fresh spawns and wiped the remembered id every turn,
-        // forcing a cold CLI spawn per HTTP round-trip.
-        if keep_alive && streaming_result.is_ok() {
-            let captured = session_for_completion.cli_session_id();
-            self.remember_opencode_session(&session_id, captured).await;
+        // stream consumed events (the stdout reader updates the shared cell
+        // before forwarding each event, so it is populated by now) and
+        // remember it under the current model for `--session` resume on the
+        // next turn. Not gated on keep_alive (one-shot CLI children exit
+        // every turn; resume only needs the id) and not gated on stream
+        // success: a quota-error turn still yields a valid CLI session id,
+        // and model-mismatched reuse is prevented at lookup time.
+        if let Some(sid) = session_for_completion.cli_session_id() {
+            self.remember_opencode_session(&session_id, Some(sid.clone()), model).await;
+            tracing::info!(event = "bridge.cli_session.captured", provider_id = %self.id,
+                 session_id = %session_id, cli_session_id = %sid,
+                 "Captured CLI conversation session id (stream)");
         }
         let done_sent_final = done_sent;
         let collected_content_final = collected_content.clone();

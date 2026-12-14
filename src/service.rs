@@ -2828,21 +2828,11 @@ impl ServiceRegistry {
 
         match response {
             Ok(crate::provider::ProviderResponse::Success { content: text, reasoning, mut tool_calls, session_id, mcp_session_id, .. }) => {
-                // CLI-provided session id for the next turn (auto-resume chain).
-                let next_cli_sid = session_id.clone().filter(|s| !s.is_empty());
-                let has_tool_calls = tool_calls.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
-                if let Some(sid) = next_cli_sid.clone() {
-                    if has_tool_calls {
-                        crate::provider::register_pending_cli_session(&req_for_provider.session_id.clone().unwrap_or_default(), Some(sid.clone())).await;
-                        info!(event = "bridge.cli_session.captured", provider_id = %provider_id,
-                             cli_session_id = %sid, "CLI session captured for next turn (tool calls pending)");
-                    } else {
-                        crate::provider::register_pending_cli_session(&req_for_provider.session_id.clone().unwrap_or_default(), Some(sid.clone())).await;
-                        crate::provider::mark_bridge_cli_session_active(&req_for_provider.session_id.clone().unwrap_or_default()).await;
-                        info!(event = "bridge.cli_session.committed", provider_id = %provider_id,
-                             cli_session_id = %sid, "CLI session committed for next turn (final turn)");
-                    }
-                }
+                // NOTE: ProviderResponse.session_id is the agentgate session
+                // id, NOT the CLI `ses_...` id. CLI session capture/resume is
+                // owned by the bridge provider (persistent_opencode_sessions);
+                // the former global pending-chain registration here stored the
+                // wrong id into a map nothing read, so it was removed.
                 crate::metrics::init_metrics().record_cli_exit(true);
                 crate::metrics::init_metrics().record_provider_call(provider_id, &request.model, true);
                 let has_tool_calls = tool_calls.as_ref().map(|v| !v.is_empty()).unwrap_or(false);

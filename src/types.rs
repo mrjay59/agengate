@@ -355,6 +355,13 @@ pub struct AddSkillRequest {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateAllRequest {
+    pub version: String,
+    pub artifacts: Option<std::collections::HashMap<String, String>>,
+}
+
+
 
 
 

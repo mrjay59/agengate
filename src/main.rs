@@ -257,6 +257,7 @@ async fn main() -> Result<()> {
                     can_execute: true,
                     version: None,
                     mode: Some("node".into()),
+                    platform: n.platform.clone(),
                     disabled_models: None,
                 }).await;
             }
@@ -362,6 +363,49 @@ async fn main() -> Result<()> {
             } else {
                 app
             };
+            // CSRF guard for cookie-authenticated portal mutations (§3)
+            let app = app.layer(axum::middleware::from_fn({
+                async move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                    let headers = req.headers().clone();
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let is_mutating = matches!(
+                        method,
+                        axum::http::Method::POST
+                            | axum::http::Method::PUT
+                            | axum::http::Method::PATCH
+                            | axum::http::Method::DELETE
+                    );
+                    // Login itself must never be blocked by a stale cookie:
+                    // the browser sends it automatically and the user has no
+                    // way to attach a CSRF header before a session exists.
+                    let csrf_exempt = path == "/auth/login";
+                    if is_mutating
+                        && !csrf_exempt
+                        && headers
+                            .get(axum::http::header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|c| c.contains("ag_portal="))
+                            .unwrap_or(false)
+                        && headers
+                            .get(axum::http::header::HeaderName::from_static("x-portal-csrf"))
+                            .and_then(|v| v.to_str().ok())
+                            != Some("1")
+                    {
+                        return axum::response::Response::builder()
+                            .status(axum::http::StatusCode::FORBIDDEN)
+                            .header(
+                                axum::http::header::CONTENT_TYPE,
+                                "application/json",
+                            )
+                            .body(axum::body::Body::from(
+                                r#"{"error":{"message":"CSRF header required","type":"invalid_request_error"}}"#,
+                            ))
+                            .unwrap();
+                    }
+                    next.run(req).await
+                }
+            }));
             // Warn if binding non-loopback without keys
             if config.server.api_keys.is_empty() && !config.auth.enabled && (host == "0.0.0.0" || host == "::") {
                 tracing::warn!("Binding to {} without api_keys: service is open to the network", host);
@@ -383,6 +427,7 @@ async fn main() -> Result<()> {
                     agentgate::cluster::node_join_loop(cfg_for_join, cluster_registry, service_registry).await;
                 });
             }
+            agentgate::portal::install_event_sender(tokio::sync::broadcast::channel(512).0);
             tracing::info!("Starting server on {}", bind_addr);
             let listener = TcpListener::bind(bind_addr.as_str()).await?;
 

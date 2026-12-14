@@ -91,6 +91,8 @@ pub enum AppError {
     Conflict(String),
     #[error("not_found: {0}")]
     NotFound(String),
+    #[error("too_many_requests: {0}")]
+    TooManyRequests(String),
     #[error("store_error: {0}")]
     StoreError(String),
 }
@@ -118,6 +120,7 @@ impl AppError {
             AppError::BadRequest(_) => "bad_request",
             AppError::Conflict(_) => "conflict",
             AppError::NotFound(_) => "not_found",
+            AppError::TooManyRequests(_) => "too_many_requests",
             AppError::StoreError(_) => "store_error",
             _ => "internal_error",
         }
@@ -155,6 +158,7 @@ impl IntoResponse for AppError {
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
+            AppError::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             AppError::StoreError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
         };
 

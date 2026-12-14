@@ -13,6 +13,8 @@ pub struct NodeRecord {
     pub id: String,
     pub url: String,
     pub mode: String,
+    #[serde(default)]
+    pub platform: Option<String>,
     #[serde(default = "default_weight")]
     pub weight: u32,
     #[serde(default = "default_max_inflight")]
@@ -42,6 +44,8 @@ fn default_max_inflight() -> u32 { 8 }
 pub struct JoinRequest {
     pub id: String,
     pub url: String,
+    #[serde(default)]
+    pub platform: Option<String>,
     #[serde(default = "default_weight")]
     pub weight: u32,
     #[serde(default = "default_max_inflight")]
@@ -72,6 +76,8 @@ pub struct HeartbeatRequest {
     pub disabled_models: Option<Vec<ModelDisabledNotice>>,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 /// Canonical key for comparing model ids across nodes/requests.
@@ -241,7 +247,7 @@ impl ClusterRegistry {
         };
         let rec = NodeRecord {
             id: req.id.clone(),
-            url: req.url,
+            url: req.url.clone(),
             mode: req.mode.unwrap_or_else(|| "node".to_string()),
             weight: req.weight.max(1),
             max_inflight: req.max_inflight.max(1),
@@ -252,6 +258,7 @@ impl ClusterRegistry {
             healthy: true,
             inflight: nodes.get(&req.id).map(|n| n.inflight).unwrap_or(0),
             drained: nodes.get(&req.id).map(|n| n.drained).unwrap_or(false),
+            platform: req.platform,
             disabled_models,
         };
         nodes.insert(req.id.clone(), rec.clone());
@@ -265,6 +272,7 @@ impl ClusterRegistry {
             if let Some(inflight) = req.inflight { n.inflight = inflight; }
             if let Some(healthy) = req.healthy { n.healthy = healthy; } else { n.healthy = true; }
             if let Some(version) = req.version { if !version.trim().is_empty() { n.version = Some(version); } }
+            if let Some(platform) = req.platform { if !platform.trim().is_empty() { n.platform = Some(platform); } }
             if let Some(list) = req.disabled_models {
                 n.disabled_models = disabled_map_from(list);
             }
@@ -405,6 +413,14 @@ impl ClusterRegistry {
                     recheck_count: prev.as_ref().map(|p| p.recheck_count).unwrap_or(0),
                     source: notice.reason.clone(),
                 });
+                // Emit quota-notice event
+                crate::portal::emit_cluster_event(serde_json::json!({ 
+                    "event": "quota-notice", 
+                    "ts": chrono::Utc::now().to_rfc3339(), 
+                    "origin_node_id": notice.origin_node_id, 
+                    "model": notice.model, 
+                    "retry_after_unix": notice.retry_after_unix 
+                }));
             }
             self.reset_sticky_for_node_model(&origin_id, &notice.model).await;
         }
@@ -497,8 +513,8 @@ mod tests {
     #[tokio::test]
     async fn selects_least_inflight_weighted() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
         reg.mark_inflight("n1", 3).await;
         let picked = reg.select_node(None).await.unwrap();
         assert_eq!(picked.id, "n2");
@@ -507,8 +523,8 @@ mod tests {
     #[tokio::test]
     async fn drains_node_is_skipped() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
         reg.set_drained("n1", true).await;
         let picked = reg.select_node(None).await.unwrap();
         assert_eq!(picked.id, "n2");
@@ -517,8 +533,8 @@ mod tests {
     #[tokio::test]
     async fn node_with_disabled_model_is_skipped() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
 
         let now = crate::service::ServiceRegistry::now_unix();
         reg.record_model_disabled(ModelDisabledNotice {
@@ -545,8 +561,8 @@ mod tests {
             retry_after_unix: now + 600,
             origin_node_id: Some("n1".into()),
         }];
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:Some(snap) }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:Some(snap) }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
 
         // Key normalization: reported `agg/...` matches requested bare id.
         let picked = reg.select_node_excluding(None, &[], Some("opencode/mimo-free")).await.unwrap();
@@ -560,8 +576,8 @@ mod tests {
     async fn shorter_cooldown_still_marks_origin_node() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), false);
         let now = crate::service::ServiceRegistry::now_unix();
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
         reg.record_model_disabled(ModelDisabledNotice { model:"m1".into(), reason:"quota".into(), retry_after_unix: now + 7200, origin_node_id: Some("n1".into()) }).await;
         // Global entry already has the longer cooldown; this must still be
         // attributed to n2 so routing skips it too.
@@ -581,8 +597,8 @@ mod tests {
     #[tokio::test]
     async fn sticky_session_prefers_same_node() {
         let reg = ClusterRegistry::new("master".into(), "master".into(), true);
-        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
-        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n1".into(), url:"http://n1:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
+        reg.upsert_node(JoinRequest { id:"n2".into(), url:"http://n2:8780".into(), weight:1, max_inflight:8, tags:vec![], can_execute:true, version:None, mode:Some("node".into()), platform:None, disabled_models:None }).await;
         let first = reg.select_node(Some("sess1")).await.unwrap();
         reg.mark_inflight(&first.id, 1).await;
         let second = reg.select_node(Some("sess1")).await.unwrap();
@@ -862,6 +878,7 @@ pub async fn node_join_loop(
             can_execute: true,
             version: Some(version.clone()),
             mode: Some("node".into()),
+            platform: Some(std::env::consts::OS.to_string()),
             disabled_models: Some(snapshot(&service, &node_id).await),
         };
         let mut rb = client.post(format!("{}/internal/cluster/join", master.trim_end_matches('/'))).json(&req);
@@ -878,6 +895,7 @@ pub async fn node_join_loop(
                         healthy: Some(true),
                         disabled_models: Some(snapshot(&service, &node_id).await),
                         version: Some(version.clone()),
+                        platform: Some(std::env::consts::OS.to_string()),
                     };
                     let mut hb_rb = client.post(format!("{}/internal/cluster/heartbeat", master.trim_end_matches('/'))).json(&hb);
                     if !join_token.is_empty() { hb_rb = hb_rb.bearer_auth(&join_token); }

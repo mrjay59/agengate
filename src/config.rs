@@ -985,6 +985,8 @@ pub struct SeedNodeConfig {
     pub max_inflight: u32,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 fn default_weight() -> u32 { 1 }

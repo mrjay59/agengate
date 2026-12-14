@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>AgentGate Portal</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#0b1021;--card:#141b2e;--border:#2a3555;--text:#e8ecf5;--muted:#94a3b8;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--ring:#38bdf8;}
+* {box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:system-ui,Segoe UI,sans-serif;font-size:14px}
+a{color:var(--accent);text-decoration:none}
+button{background:var(--card);border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:6px;cursor:pointer;font:inherit}
+button:hover{border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:var(--accent);color:#001f2e;border:none}
+button.danger{background:var(--bad);border:none;color:#fff}
+.small{font-size:12px;color:var(--muted)}
+label{display:flex;flex-direction:column;gap:4px;font-size:13px}
+input,select,textarea{background:#0e1426;border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:6px;width:100%}
+input:focus{outline:none;border-color:var(--accent)}
+.row{display:flex;gap:8px;align-items:center}
+.col{display:flex;flex-direction:1;gap:8px}
+.app{max-height:100%;display:flex;flex-direction:column}
+header{height:48px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 16px;background:#0f1629;z-index:10}
+header h1{font-size:16px;letter-spacing:.4px;text-transform:uppercase}
+header .user{font-size:12px;color:var(--muted)}
+nav{flex:1;display:flex;gap:2px;padding:4px 16px;overflow-x:auto;border-bottom:1px solid var(--border)}
+nav a{padding:6px 12px;border-radius:6px;color:var(--muted);font-size:13px;border:1px solid transparent;white-space:nowrap}
+nav a.active{border-color:var(--accent);color:var(--accent)}
+main{flex:1;overflow:auto;padding:16px}
+.banner{padding:8px 12px;border-radius:6px;font-size:13px;margin-bottom:12px;display:flex;align-items:center;gap:8px}
+.banner.dev{background:#1b2a3a;border:1px solid #3b4f70;color:#93c5fd}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:14px}
+.card h3{font-size:14px;margin-bottom:10px;color:var(--accent)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:6px 8px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);font-size:11px;text-transform:uppercase}
+tr:hover td{background:#12182c}
+.badge{display:inline-block;font-size:11px;padding:2px 6px;border-radius:10px;border:1px solid}
+.badge.ok{background:#16452f;border-color:#22c55e;color:#bbf7d0}
+.badge.bad{background:#4d1a1f;border-color:#ef4444;color:#fecaca}
+.badge.warn{background:#4d3300;border-color:#f59e0b;color:#fde68a}
+.badge.inline{background:var(--border);color:var(--muted)}
+.progress{height:8px;background:#1e293b;border-radius:4px;overflow:hidden;margin-top:4px}
+.progress .fill{height:100%;background:var(--accent);width:0%}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
+.modal.open{display:flex}
+.modal .panel{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:20px;width:100%;max-width:560px;max-height:90vh;overflow:auto}
+.modal .panel h3{margin-bottom:14px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.grid2{grid-template-columns:1fr}}
+.toast{position:fixed;bottom:16px;right:16px;background:#141b2e;border:1px solid var(--border);color:var(--text);padding:10px 14px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.4);display:none;z-index:60;animation:fadein .2s}
+@keyframes fadein{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+input[type=checkbox]{width:unset}
+ul{padding-left:18px}
+canvas#traffic{width:100%;height:420px;background:#0a0f1e;border:1px solid var(--border);border-radius:8px;display:block}
+.canvas-wrap{position:relative}
+.live-badge{display:inline-flex;align-items:center;gap:6px;font-size:11px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);animation:blink 1.2s infinite}
+@keyframes blink{0%,80%,100%{opacity:1}40%{opacity:.3}}
+.err{color:var(--bad);font-size:12px;margin-top:4px;display:none}
+.hidden{display:none !important}
+.btn-sm{padding:4px 8px;font-size:12px}
+.terminal{background:#050a14;border:1px solid var(--border);border-radius:6px;padding:10px;font:12px ui-monospace,SFMono-Regular;color:#a5f3fc;max-height:300px;overflow:auto}
+.terminal .line{margin:2px 0}
+.terminal .ok{color:var(--ok)}.terminal .bad{color:var(--bad)}.terminal .warn{color:var(--warn)}
+</style>
+</head>
+<body>
+<div class="app">
+<header>
+<h1>agentgate <span class="small">portal</span></h1>
+<div class="user" id="userInfo">anonim</div>
+</header>
+<nav id="nav">
+<a href="#login" data-page="login" class="navlink">login</a>
+<a href="#nodes" data-page="nodes">nodes</a>
+<a href="#traffic" data-page="traffic">traffic</a>
+<a href="#keys" data-page="keys">api keys</a>
+<a href="#providers" data-page="providers">providers</a>
+<a href="#update" data-page="update">update</a>
+</nav>
+<main>
+<section id="page-login" class="page">
+<div class="card" style="max-width:420px;margin:0 auto">
+<h2>login</h2>
+<p class="small">Masukkan API key admin. Sesi disimpan sebagai cookie <code>ag_portal</code> (HttpOnly, SameSite=Strict).</p>
+<div id="devBanner" class="banner dev hidden"><span class="dot"></span><strong>mode dev — auth nonaktif</strong> portal terbuka tanpa login (default instalasi).</p>
+<div id="loginErr" class="err">login gagal: kunci tidak valid atau sesi kadaluarsa.</div>
+<label>API Key <input id="loginKey" type="password" placeholder="agk_xxxx"></label>
+<button class="primary" id="btnLogin">masuk</button>
+<button id="btnDevSkip" class="btn-sm" style="display:none">lanjutkan tanpa login (dev)</button>
+<p class="small" style="margin-top:8px">ketika lifecycle auth aktif, semua halaman /admin memerlukan scope <code>admin</code>.</p>
+</div>
+</section>
+
+<section id="page-nodes" class="page hidden">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<h2>node cluster</h2>
+<div class="row"><span class="small">polling 2 detik</span> <button id="btnRefreshNodes" class="btn-sm">segarkan</button></div>
+</div>
+<div id="nodesErr" class="err"></div>
+<div class="grid" id="nodesList"></div>
+</section>
+
+<section id="page-traffic" class="page hidden">
+<h2>traffic master → node</h2>
+<div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+<span class="live-badge"><span class="dot" id="sseDot"></span><span id="sseStatus">hubungkan ke event stream…</span></span>
+<button id="btnSseReconnect" class="btn-sm">hubungkan ulang</button>
+<span class="small" id="sseNote"></span>
+</div>
+<div class="canvas-wrap"><canvas id="traffic"></canvas></div>
+<div class="grid" style="margin-top:12px">
+<div class="card"><h3>legenda</h3>
+<ul class="small" style="line-height:1.8">
+<li><span class="badge ok" style="background:transparent;border:none;padding:0">●</span> selected — paket master→node</li>
+<li><span class="badge bad" style="background:transparent;border:none;padding:0">●</span> retry — paket kembali / node flash merah</li>
+<li><span class="badge warn" style="background:transparent;border:none;padding:0">●</span> precommit-reject — node flash amber</li>
+<li><span class="badge inline">●</span> http-failover — paket master→9router badge</li>
+<li><span class="badge inline">●</span> quota-notice — node badge pulse</li>
+<li><span class="badge inline">●</span> node-snapshot — intensity lingkaran inflight</li>
+</ul></div>
+</div>
+</section>
+
+<section id="page-keys" class="page hidden">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<h2>api keys</h2>
+<button class="primary" id="btnCreateKey">buat kunci</button>
+</div>
+<div id="keysErr" class="err"></div>
+<div class="grid" id="keysList"></div>
+<div class="modal" id="modalKeyCreate">
+<div class="panel">
+<h3>buat kunci baru</h3>
+<form id="frmCreateKey">
+<label>Nama <input name="name" required></label>
+<label>Scopes (comma) <input name="scopes" placeholder="admin,models:read"></label>
+<label>Allowed providers (comma) <input name="allowed_providers" placeholder="opencode,ollama"></label>
+<label>Allowed models (comma) <input name="allowed_models" placeholder="gpt-4o,claude-3"></label>
+<label>Expires at (unix detik, kosong=never) <input name="expires_at" type="number"></label>
+<label>Max uses total <input name="max_uses_total" type="number"></label>
+<div class="row" style="margin-top:8px"><label><input type="checkbox" name="quota_rpd"> Requests per day</label><input name="quota_requests_per_day" type="number" placeholder="mis. 1000"></div>
+<button type="submit" class="primary">buat</button><button type="button" class="btn-sm" onclick="closeModal('modalKeyCreate')">batal</button>
+</form>
+<div id="keySecret" class="hidden" style="margin-top:12px"><h4>secret ditampilkan sekali ini saja</h4><div class="row"><input id="keySecretVal" readonly style="flex:1"><button class="btn-sm" onclick="copySecret()">copy</button></div><p class="small warn">simpan sekarang — tidak akan ditampilkan lagi.</p></div>
+</div></div>
+<div class="modal" id="modalKeyUsage" style="padding:0">
+<div class="panel" style="max-width:700px"><h3>usage kunci <span id="usageKeyName"></span></h3><div class="terminal" id="usageLog"></div><button class="btn-sm" onclick="closeModal('modalKeyUsage')">tutup</button></div></div>
+</section>
+
+<section id="page-providers" class="page hidden">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<h2>providers</h2>
+<button class="primary" id="btnAddProvider">tambah provider</button>
+</div>
+<div id="providersErr" class="err"></div>
+<div class="grid" id="providersList"></div>
+<div class="modal" id="modalProvider">
+<div class="panel">
+<h3 id="provModalTitle">tambah provider</h3>
+<form id="frmProvider">
+<label>Tipe <select name="type" id="provType"><option value="cli">CLI (bin/cmd)</option><option value="http">HTTP (OpenAI-compatible)</option></select></label>
+<div id="provCliFields">
+<label>ID <input name="id" required></label>
+<label>Binary <input name="bin" required placeholder="/usr/local/bin/opencode"></label>
+<label>Models (comma) <input name="models" placeholder="gpt-4o,claude-3-opus"></label>
+<label>Models cmd <input name="models_cmd" placeholder="--models"></label>
+<label>Chat cmd <input name="chat_cmd" placeholder="--chat"></label>
+<label>Keep alive (ms) <input name="keep_alive" type="number" value="30000"></label>
+<label>Transport <select name="transport"><option>stdio</option><option>http</option></select></label>
+<label><input type="checkbox" name="enabled" checked> Enabled</label>
+</div>
+<div id="provHttpFields" class="hidden">
+<label>ID <input name="id" required></label>
+<label>Base URL <input name="base_url" required placeholder="https://api.example.com/v1"></label>
+<label>Auth type <select name="auth_type"><option value="bearer">Bearer</option><option value="api-key">API Key</option><option value="none">None</option></select></label>
+<label>API key env name <input name="api_key_env" placeholder="AGENTGATE_PROVIDER_KEY"> <span class="small warn">disarankan — jangan masukkan nilai kunci secara inline</span></label>
+<label>Mapping status <select name="mapping_status"><option>pending</option><option>ok</option><option>failed</option></select></label>
+<label>Timeout (detik) <input name="timeout" type="number" value="60"></label>
+<label>Retries <input name="retries" type="number" value="3"></label>
+<label><input type="checkbox" name="forward_headers"> Forward headers</label>
+<label><input type="checkbox" name="forward_query"> Forward query</label>
+<label>Models seed (comma) <input name="models_seed" placeholder="gpt-4o,gpt-3.5-turbo"></label>
+</div>
+<div class="row" style="margin-top:10px;justify-content:flex-end;gap:8px">
+<button type="button" class="btn-sm" onclick="testProviderForm()">test</button>
+<button type="submit" class="primary">simpan</button>
+<button type="button" class="btn-sm" onclick="closeModal('modalProvider')">batal</button>
+</div>
+</form>
+<div id="provResult" style="margin-top:10px"></div>
+</div></div>
+</section>
+
+<section id="page-update" class="page hidden">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+<h2>one-click update</h2>
+<div class="row" style="gap:6px">
+<input id="updVersion" type="text" placeholder="0.3.68" value="0.3.68">
+<button class="primary" id="btnUpdateAll">update semua node</button>
+<button class="danger" id="btnUpdateCancel" style="display:none">batal</button>
+</div>
+</div>
+<div class="row" style="gap:12px;flex-wrap:wrap;margin-bottom:8px">
+<label class="small">binary linux: <input id="updArtLinux" type="file"></label>
+<label class="small">binary windows (.exe): <input id="updArtWindows" type="file"></label>
+</div>
+<div class="small" style="margin-bottom:8px">Kedua binary di-encode base64 di browser dan dikirim ke master. Node dengan platform tanpa artifact akan dilaporkan gagal (tidak ada push untuk platform itu).</div>
+<div id="updErr" class="err"></div>
+<div id="winBanner" class="banner dev" style="background:#3a1f00;border-color:#b45309;color:#fdba74;display:none">
+<span class="dot" style="background:#f59e0b"></span><strong>Windows:</strong> binary di-stage sebagai <code>.new</code> dan perlu swap manual/launcher sebelum versi baru terdeteksi.
+</div>
+<div class="grid" id="updNodes"></div>
+<div class="terminal" id="updLog" style="margin-top:10px"></div>
+</section>
+</main>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const BASE = location.origin;
+const CSRF_HEADERS = {'X-Portal-CSRF': '1'};
+let sse = null, sseBackoff = 1000, sseNodes = new Map(), inflightTarget = {};
+let ctx = null, nodes = {}, width=0,height=0, packets=[], animId;
+const pages = document.querySelectorAll('.page');
+function show(page){pages.forEach(p=>p.classList.add('hidden'));document.getElementById('page-'+page).classList.remove('hidden');document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));}
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',3000);}
+function api(path,opts={}){const h={...CSRF_HEADERS,...opts.headers};if(opts.body&&!h['Content-Type']&&!h['content-type'])h['Content-Type']='application/json';return fetch(BASE+path,{...opts,headers:h}).then(async r=>{let b;try{b=await r.json()}catch(e){b={}};if(!r.ok)throw Object.assign(new Error(b.error||r.statusText||r.status),{status:r.status,body:b});return b;});}
+async function me(){try{const d=await api('/auth/me');document.getElementById('userInfo').textContent=d.session_id||'sesi';return d;}catch(e){return null;}}
+async function login(){const key=document.getElementById('loginKey').value.trim();if(!key){showErr('loginErr','masukkan API key');return;}try{const r=await fetch(BASE+'/auth/login',{method:'POST',headers:{'Content-Type':'application/json',...CSRF_HEADERS},body:JSON.stringify({api_key:key})});if(!r.ok){showErr('loginErr',r.status===401?'API key salah atau bukan admin':('login gagal: HTTP '+r.status));return;}document.getElementById('loginErr').style.display='none';const m=await me();if(m){show('nodes');initNodes();initTraffic();}else{showErr('loginErr','sesi tidak terbentuk (cookie ditolak browser?)');}}catch(e){showErr('loginErr','tidak dapat menghubungi master: '+e.message);}}
+function showErr(id,m){const el=document.getElementById(id);el.textContent=m;el.style.display='block';}
+async function init(){const m=await me();if(m){show('nodes');initNodes();initTraffic();return;}const dev=document.getElementById('devBanner');try{const r=await fetch(BASE+'/auth/me');if(r.status===401){dev.classList.remove('hidden');document.getElementById('btnDevSkip').style.display='inline-block';show('login');return;}}catch(e){}show('login');}
+document.getElementById('btnLogin').onclick=login;
+document.getElementById('loginKey').onkeydown=e=>e.key==='Enter'&&login();
+document.getElementById('btnDevSkip').onclick=()=>{show('nodes');initNodes();initTraffic();};
+document.getElementById('nav').onclick=e=>{const a=e.target.closest('a[data-page]');if(a){e.preventDefault();show(a.dataset.page);if(a.dataset.page==='nodes'){initNodes();}if(a.dataset.page==='traffic'){initTraffic();}if(a.dataset.page==='keys'){loadKeys();}if(a.dataset.page==='providers'){loadProviders();}if(a.dataset.page==='update'){loadUpdateNodes();}}};
+
+async function loadNodes(){try{const r=await api('/internal/cluster/nodes');renderNodes(r.nodes||r);}catch(e){document.getElementById('nodesErr').textContent='tidak dapat memuat node: '+e.message;}}
+function initNodes(){loadNodes();setInterval(loadNodes,2000);}document.getElementById('btnRefreshNodes').onclick=loadNodes;
+function renderNodes(list){const el=document.getElementById('nodesList');el.innerHTML='';(list||[]).forEach(n=>{sseNodes.set(n.id,n);const age=Math.max(0,Date.now()-(n.last_seen_ms||Date.now()))/1000;const pct=n.max_inflight?Math.round((n.inflight/ Math.max(1,n.max_inflight))*100):0;const dm=Array.isArray(n.disabled_models)?n.disabled_models:Object.values(n.disabled_models||{});const d=document.createElement('div');d.className='card';d.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:start"><div><div style="font-weight:700">${escape(n.id)}</div><div class="small">${escape(n.url)}</div><div class="small">v${escape(n.version||'?')} • ${n.healthy?'sehat':'drained'}</div></div><div class="row" style="gap:6px"><span class="badge ${n.healthy?'ok':'bad'}">${n.healthy?'healthy':'drained'}</span><span class="badge inline">last ${age.toFixed(0)}s</span></div></div><div class="progress"><div class="fill" style="width:${pct}%;background:${pct>80?'var(--bad)':'var(--accent)'}"></div></div><div class="small">${n.inflight||0}/${n.max_inflight||0} inflight</div>${dm.length?`<div class="small warn">disabled: ${dm.map(m=>escape(m.model)+' ('+Math.round((m.retry_after_unix||0))+'s)').join(', ')}</div>`:''}<div class="row" style="margin-top:8px;gap:6px"><button class="btn-sm" onclick="nodeAction('${escape(n.id)}','${n.drained?'enable':'drain'}')">${n.drained?'aktifkan':'nonaktifkan'}</button><button class="btn-sm" onclick="nodeDetail('${escape(n.id)}')">detail</button></div>`;el.appendChild(d);});}
+async function nodeAction(id,act){if(!confirm(`${act==='drain'?'Nonaktifkan':'Aktifkan'} node ini?`))return;try{await api(`/internal/cluster/nodes/${encodeURIComponent(id)}/${act}`,{method:'POST'});toast(act+' terkirim');loadNodes();}catch(e){toast('gagal: '+e.message);}}
+async function nodeDetail(id){alert(JSON.stringify(sseNodes.get(id)||{},null,2));}
+
+// ── traffic animation ──
+function initTraffic(){const c=document.getElementById('traffic');ctx=c.getContext('2d');resize();window.onresize=resize;connectSse();animLoop();}
+function resize(){const c=document.getElementById('traffic');c.width=c.parentElement.clientWidth;c.height=420;width=c.width;height=c.height;}
+function connectSse(){if(sse){try{sse.close()}catch(e){}}const url=BASE+'/internal/cluster/events';try{sse=new EventSource(url,{withCredentials:true});}catch(e){fallbackMode();return;}sse.onopen=()=>{sseBackoff=1000;document.getElementById('sseStatus').textContent='live events';document.getElementById('sseDot').style.background='var(--ok)';document.getElementById('sseNote').textContent='';};sse.onmessage=e=>{try{handleSse(JSON.parse(e.data))}catch(err){}};sse.onerror=()=>{sse.close();sse=null;document.getElementById('sseStatus').textContent='putus — fallback polling';document.getElementById('sseDot').style.background='var(--bad)';setTimeout(connectSse,sseBackoff);sseBackoff=Math.min(sseBackoff*2,30000);};}
+function fallbackMode(){document.getElementById('sseStatus').textContent='SSE tidak tersedia — polling-only (tanpa paket)';document.getElementById('sseDot').style.background='var(--bad)';document.getElementById('sseNote').textContent='live events unavailable';}
+function handleSse(ev){const t=ev.event||ev.type||'';
+if(t==='resync'){sseNodes.clear();if(ev.nodes)ev.nodes.forEach(n=>sseNodes.set(n.id,n));return;}
+if(t==='update.progress'||t==='update-progress'){renderUpdateProgress(ev);return;}
+if(t==='update.done'){const b=document.getElementById('btnUpdateAll');b.style.display='';b.disabled=false;document.getElementById('btnUpdateCancel').style.display='none';toast('update selesai'+(ev.cancelled?' (dibatalkan)':''));loadUpdateNodes();return;}
+const node=ev.node_id||ev.target;if(node)sseNodes.set(node.id||node,{id:node});
+if(t==='selected'||t==='retry'||t==='http-failover'){addPacket(ev.target||ev.node_id,t==='retry'?'return':t==='http-failover'?'failover':'forward',t==='retry');}
+if(t==='precommit-reject'){flashNode(ev.node_id,'warn');}
+if(t==='quota-notice'){flashNode(ev.origin_node_id||ev.node_id,'quota');}
+if(t==='node-snapshot'){if(ev.nodes)ev.nodes.forEach(n=>{sseNodes.set(n.id,n);inflightTarget[n.id]=n.inflight;});}
+}
+function flashNode(id,cls){const el=document.querySelector(`[data-node="${escapeId(id)}"]`);if(el){el.classList.add(cls==='warn'?'node-warn':'node-bad');setTimeout(()=>el.classList.remove('node-warn','node-bad'),600);}}
+function addPacket(target,type,ret){const mx=width/2,my=height/2;const n=sseNodes.get(target)||{id:target};const angle=(Math.atan2(0-my,0-mx)+Math.PI*2)%(Math.PI*2);const offset=(packets.length%6)*0.5;const tx=mx+Math.cos(angle+offset)*150;const ty=my+Math.sin(angle+offset)*150;packets.push({x:mx,y:my,tx,ty,t:0,dur:type==='return'?700:1000,type,node:target});}
+function animLoop(){if(!ctx)return;ctx.clearRect(0,0,width,height);const mx=width/2,my=height/2;ctx.beginPath();ctx.arc(mx,my,18,0,Math.PI*2);ctx.fillStyle='var(--accent)';ctx.fillStyle='var(--accent)';ctx.fill();ctx.fillStyle='var(--muted)';ctx.font='12px system-ui';ctx.fillText('master',mx-16,my+6);sseNodes.forEach((n,i,arr)=>{const a=(i/arr.length)*Math.PI*2;const x=mx+Math.cos(a)*160;const y=my+Math.sin(a)*120;ctx.beginPath();ctx.arc(x,y,12,0,Math.PI*2);ctx.fillStyle=n.drained?'#4d1a1f':'#1e293b';ctx.fill();ctx.strokeStyle='#2a3555';ctx.stroke();ctx.fillStyle='#fff';ctx.font='10px system-ui';ctx.fillText(String(n.id).slice(0,8),x-20,y+22);const pct=n.max_inflight?Math.round((n.inflight/Math.max(1,n.max_inflight))*100):0;ctx.beginPath();ctx.arc(x,y,14,0,(pct/100)*Math.PI*2);ctx.strokeStyle=pct>80?'var(--bad)':'var(--accent)';ctx.lineWidth=3;ctx.stroke();});packets=(packets.filter(p=>{p.t+=16;if(p.t>=p.dur)return false;const k=p.t/p.dur;const x=mx+(p.tx-mx)*k;const y=my+(p.ty-my)*k;ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.fillStyle=p.type==='return'?'var(--bad)':p.type==='failover'?'#f59e0b':'var(--accent)';ctx.fill();return true}));animId=requestAnimationFrame(animLoop);}
+function escapeId(s){return String(s).replace(/[^a-z0-9]/gi,'_');}
+
+// ── keys ──
+async function loadKeys(){try{const list=await api('/admin/keys');renderKeys(list);}catch(e){document.getElementById('keysErr').textContent='gagal memuat kunci: '+e.message;}}
+function renderKeys(list){const el=document.getElementById('keysList');el.innerHTML='';list.forEach(k=>{const d=document.createElement('div');d.className='card';d.innerHTML=`<div style="display:flex;justify-content:space-between"><div><div style="font-weight:700">${escape(k.name)}</div><div class="small">${k.id} • ${(k.scopes||[]).join(',')}</div><div class="small">provider: ${(k.allowed_providers||[]).join(',')||'-'} model: ${(k.allowed_models||[]).join(',')||'-'}</div></div><div class="row" style="gap:6px"><button class="btn-sm" onclick="keyUsage('${escape(k.id)}')">usage</button><button class="btn-sm" onclick="keyRevoke('${escape(k.id)}')">revoke</button><button class="btn-sm" onclick="keyRotate('${escape(k.id)}')">rotate</button></div></div>`;el.appendChild(d);});}
+document.getElementById('btnCreateKey').onclick=()=>{document.getElementById('frmCreateKey').reset();document.getElementById('keySecret').classList.add('hidden');openModal('modalKeyCreate');};
+document.getElementById('frmCreateKey').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);const body={name:fd.get('name'),scopes:splitCsv(fd.get('scopes')),allowed_providers:splitCsv(fd.get('allowed_providers')),allowed_models:splitCsv(fd.get('allowed_models')),expires_at:fd.get('expires_at')?parseInt(fd.get('expires_at')):null,max_uses_total:fd.get('max_uses_total')?parseInt(fd.get('max_uses_total')):null};const q={};if(fd.get('quota_rpd'))q.requests_per_day=parseInt(fd.get('quota_requests_per_day'))||0;if(Object.keys(q).length)body.quota=q;try{const r=await api('/admin/keys',{method:'POST',body:JSON.stringify(body)});document.getElementById('keySecretVal').value=r.secret||r.key||'';document.getElementById('keySecret').classList.remove('hidden');closeModal('modalKeyCreate');openModal('modalKeyCreate');loadKeys();toast('kunci dibuat — salin secret sekarang');}catch(err){toast('gagal membuat kunci: '+err.message);}};
+function splitCsv(s){return s?s.split(',').map(x=>x.trim()).filter(Boolean):[];}
+async function keyUsage(id){try{const u=await api('/admin/usage?key_id='+encodeURIComponent(id));document.getElementById('usageKeyName').textContent=id;document.getElementById('usageLog').textContent=JSON.stringify(u,null,2);openModal('modalKeyUsage');}catch(e){toast('gagal memuat usage: '+e.message);}}
+async function keyRevoke(id){if(!confirm('revoke kunci '+id+'?'))return;try{await api(`/admin/keys/${encodeURIComponent(id)}/revoke`,{method:'POST'});toast('dikabur');loadKeys();}catch(e){toast('gagal: '+e.message);}}
+async function keyRotate(id){if(!confirm('rotate secret kunci '+id+'?'))return;try{const r=await api(`/admin/keys/${encodeURIComponent(id)}/rotate`,{method:'POST'});alert('secret baru (sekali): '+JSON.stringify(r.secret||r.key));loadKeys();}catch(e){toast('gagal: '+e.message);}}
+
+// ── providers ──
+async function loadProviders(){try{const list=await api('/admin/providers');renderProviders(list);}catch(e){document.getElementById('providersErr').textContent='gagal memuat provider: '+e.message;}}
+function renderProviders(list){const el=document.getElementById('providersList');el.innerHTML='';list.forEach(p=>{const d=document.createElement('div');d.className='card';d.innerHTML=`<div style="display:flex;justify-content:space-between"><div><div style="font-weight:700">${escape(p.id)}</div><div class="small">${p.type||'cli'} • ${p.enabled?'aktif':'nonaktif'} • ${(p.models||[]).join(',')||'-'}</div></div><div class="row" style="gap:6px"><button class="btn-sm" onclick="editProvider('${escape(p.id)}')">edit</button><button class="btn-sm" onclick="testProvider('${escape(p.id)}')">test</button><button class="btn-sm" onclick="syncModels('${escape(p.id)}')">sync</button><button class="btn-sm danger" onclick="delProvider('${escape(p.id)}')">hapus</button></div></div>`;el.appendChild(d);});}
+document.getElementById('btnAddProvider').onclick=()=>{document.getElementById('frmProvider').reset();document.getElementById('provModalTitle').textContent='tambah provider';document.getElementById('provResult').textContent='';toggleProvType();openModal('modalProvider');};
+function toggleProvType(){const t=document.getElementById('provType').value;document.getElementById('provCliFields').classList.toggle('hidden',t!=='cli');document.getElementById('provHttpFields').classList.toggle('hidden',t!=='http');}document.getElementById('provType').onchange=toggleProvType;
+async function editProvider(id){try{const p=await api('/admin/providers/'+encodeURIComponent(id));document.getElementById('frmProvider').reset();for(const k in p){const i=document.getElementById('frmProvider').elements[k];if(i)i.value=p[k];}document.getElementById('provType').value=p.type||'cli';toggleProvType();document.getElementById('provModalTitle').textContent='edit '+id;document.getElementById('provResult').textContent='';openModal('modalProvider');}catch(e){toast('gagal memuat provider: '+e.message);}}
+document.getElementById('frmProvider').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);const id=fd.get('id');const body={type:fd.get('type'),id,enabled:fd.get('enabled')==='on',models:splitCsv(fd.get('models')),models_cmd:splitCsv(fd.get('models_cmd')),chat_cmd:splitCsv(fd.get('chat_cmd'))};if(body.type==='http'){Object.assign(body,{base_url:fd.get('base_url'),auth_type:fd.get('auth_type'),api_key_env:fd.get('api_key_env')||undefined,mapping_status:fd.get('mapping_status'),timeout:parseInt(fd.get('timeout'))||60,retries:parseInt(fd.get('retries'))||3,forward_headers:fd.get('forward_headers')==='on',forward_query:fd.get('forward_query')==='on',models_seed:splitCsv(fd.get('models_seed'))});}else{Object.assign(body,{bin:fd.get('bin'),keep_alive:parseInt(fd.get('keep_alive'))||30000,transport:fd.get('transport')});}try{await api('/admin/providers/'+encodeURIComponent(id),{method:'PUT',body:JSON.stringify(body)});toast('disimpan');closeModal('modalProvider');loadProviders();}catch(err){document.getElementById('provResult').textContent='gagal: '+err.message;}};
+function testProviderForm(){const fd=new FormData(document.getElementById('frmProvider'));const id=fd.get('id');testProvider(id);}
+async function testProvider(id){try{const r=await api('/admin/providers/'+encodeURIComponent(id),{method:'POST'});document.getElementById('provResult').textContent='test OK: '+JSON.stringify(r);toast('provider '+id+' test berhasil');}catch(e){document.getElementById('provResult').textContent='test gagal: '+e.message;toast('test provider gagal');}}
+async function syncModels(id){try{await api('/admin/providers/'+encodeURIComponent(id)+'/sync',{method:'POST'});toast('models disinkronkan');loadProviders();}catch(e){toast('sync gagal: '+e.message);}}
+async function delProvider(id){if(!confirm('hapus provider '+id+'?'))return;try{await api('/admin/providers/'+encodeURIComponent(id),{method:'DELETE'});toast('dihapus');loadProviders();}catch(e){toast('gagal: '+e.message);}}
+
+// ── update ──
+async function loadUpdateNodes(){try{const r=await api('/internal/cluster/nodes');renderUpdateNodes(r.nodes||r);}catch(e){document.getElementById('updErr').textContent='gagal memuat node: '+e.message;}}
+function renderUpdateNodes(list){const el=document.getElementById('updNodes');el.innerHTML='';const nodesArr=list||[];const win=nodesArr.some(n=>/windows|win32|win64/i.test((n.platform||'')+' '+(n.id||'')+' '+(n.url||'')));document.getElementById('winBanner').style.display=win?'block':'none';nodesArr.forEach(n=>{const d=document.createElement('div');d.className='card';d.innerHTML=`<div style="display:flex;justify-content:space-between"><div><div style="font-weight:700">${escape(n.id)}</div><div class="small">${escape(n.url)} • v${escape(n.version||'?')} • ${escape(n.platform||'?')}</div><div class="small" id="updState-${escapeId(n.id)}">siap</div></div><div class="row" style="gap:6px"><button class="btn-sm" onclick="rollbackNode('${escape(n.id)}')">rollback</button><button class="btn-sm" onclick="nodeDetail('${escape(n.id)}')">detail</button></div></div>`;el.appendChild(d);});}
+function renderUpdateProgress(ev){const d=document.getElementById('updState-'+escapeId(ev.node_id));if(d){d.textContent=ev.state+' '+(Math.round(ev.progress*100))+'%';d.className='small '+ (ev.state==='failed'?'bad':ev.state==='rejoined'?'ok':'');}const log=document.getElementById('updLog');const line=document.createElement('div');line.className='line '+(ev.state==='failed'?'bad':'');line.textContent=new Date(ev.ts).toLocaleTimeString()+' '+ev.node_id+' '+ev.state;log.appendChild(line);log.scrollTop=log.scrollHeight;}
+function fileToBase64(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>{const s=String(r.result||'');const i=s.indexOf(',');res(i>=0?s.slice(i+1):s);};r.onerror=()=>rej(r.error||new Error('baca file gagal'));r.readAsDataURL(file);});}
+async function collectArtifacts(){const artifacts={};const lin=document.getElementById('updArtLinux').files[0];const win=document.getElementById('updArtWindows').files[0];if(lin)artifacts.linux_x86_64=await fileToBase64(lin);if(win)artifacts.windows_x64=await fileToBase64(win);return artifacts;}
+document.getElementById('btnUpdateAll').onclick=async()=>{const v=document.getElementById('updVersion').value.trim();if(!v){showErr('updErr','masukkan versi target');return;}document.getElementById('updErr').textContent='';try{toast('membaca artifact…');const artifacts=await collectArtifacts();if(!Object.keys(artifacts).length){showErr('updErr','pilih minimal satu binary (linux dan/atau windows)');return;}document.getElementById('btnUpdateAll').disabled=true;await api('/internal/cluster/update-all',{method:'POST',body:JSON.stringify({version:v,artifacts})});document.getElementById('btnUpdateAll').style.display='none';document.getElementById('btnUpdateCancel').style.display='inline-block';toast('update dimulai');loadUpdateNodes();}catch(e){document.getElementById('updErr').textContent='gagal memulai update: '+e.message;document.getElementById('btnUpdateAll').disabled=false;}};
+document.getElementById('btnUpdateCancel').onclick=async()=>{try{await api('/internal/cluster/update-all/cancel',{method:'POST'});toast('permintaan batal dikirim');}catch(e){toast('gagal membatalkan: '+e.message);}};
+async function rollbackNode(id){if(!confirm('rollback node '+id+'?'))return;try{await api(`/internal/cluster/nodes/${encodeURIComponent(id)}/rollback-binary`,{method:'POST'});toast('rollback dimulai');loadUpdateNodes();}catch(e){toast('gagal: '+e.message);}}
+
+// ── utils ──
+function openModal(id){document.getElementById(id).classList.add('open');}
+function closeModal(id){document.getElementById(id).classList.remove('open');}
+document.querySelectorAll('.modal').forEach(m=>m.onclick=e=>{if(e.target===m)closeModal(m.id);});
+function escape(s){return String(s).replace(/[&<>"']/g,c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;" }[c]));}
+init();
+</script>
+</body>
+</html>

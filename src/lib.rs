@@ -4,6 +4,7 @@ pub mod config;
 pub mod doctor;
 pub mod error;
 pub mod gateway;
+pub mod portal;
 pub mod openai;
 pub mod permission;
 pub mod provider;
