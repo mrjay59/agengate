@@ -1,6 +1,6 @@
 [package]
 name = "agentgate"
-version = "0.3.66"
+version = "0.3.67"
 edition = "2021"
 default-run = "agentgate"
 
@@ -39,6 +39,8 @@ libc = "0.2"
 # FIX-KEYSTORE: cryptographic hash + secure random for API key secrets.
 # `ring` is already in the dependency graph via rustls, so this adds no new crate.
 ring = "0.17"
+
+base64 = "0.22"
 
 [dev-dependencies]
 tokio-test = "0.4"

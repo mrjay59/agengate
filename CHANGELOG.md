@@ -1,5 +1,21 @@
 # Changelog — AgentGate
 
+## 0.3.67 — 2026-12-14
+
+### Session longevity: capture CLI session id in the stdout reader
+- The opencode bridge stdout reader now captures the CLI `ses_…` id
+  from every event into the shared cell. Previously capture only
+  happened inside `wait_for_completion` consumers, which the
+  streaming path bypasses — so `cli_session_id()` after a streamed
+  turn was still `None`, the remembered id was wiped each turn, and
+  every HTTP round-trip cold-spawned a new CLI session (measured on
+  local-pc: 15 one-second muse-ember sessions/day, cache_read=0,
+  vs direct-CLI long sessions at ~97% prompt-cache reads).
+- With capture fixed, the 0.3.66 capture-after-stream + TTL-touch
+  reuse logic can actually resume the same CLI conversation across
+  turns. Memory bounds unchanged (cap 4, TTL from keep_alive,
+  eviction closes child trees).
+
 ## 0.3.66 — 2026-12-14
 
 ### Bridge session longevity: true resume reuse + quota probe suppression

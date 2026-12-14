@@ -532,9 +532,18 @@ impl OpenCodeSession {
             info!(target: "agentgate.bridge.opencode.stderr", line_count, "opencode stderr reader finished");
         });
 
+        // FIX-SESSION-LONGEVITY: shared CLI session-id cell, updated by the
+        // stdout reader below (single capture point for ALL consumption
+        // paths). Previously only wait_for_completion captured it, so the
+        // streaming path (which consumes the channel directly) never
+        // learned the ses_ id and every turn cold-spawned a new session.
+        let opencode_session_id_cell: Arc<RwLock<Option<String>>> =
+            Arc::new(RwLock::new(opencode_session_id.clone()));
+
         // Spawn stdout reader task
         let event_tx_stdout = event_tx.clone();
         let child_for_stdout = child.clone();
+        let session_id_cell_for_stdout = opencode_session_id_cell.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             let mut line_count: u64 = 0;
@@ -555,6 +564,11 @@ impl OpenCodeSession {
                     continue;
                 }
                 if let Ok(json) = serde_json::from_str::<Value>(&line) {
+                    if let Some(sid) = Self::extract_opencode_session_id(&json) {
+                        if let Ok(mut guard) = session_id_cell_for_stdout.write() {
+                            *guard = Some(sid);
+                        }
+                    }
                     // Filter out "deactivated" events emitted by opencode on clean shutdown
                     // to avoid unnecessary channel traffic and parser processing.
                     if json.get("type").and_then(|v| v.as_str()) == Some("deactivated") {
@@ -607,7 +621,7 @@ impl OpenCodeSession {
             workdir,
             continuation_tx: Arc::new(Mutex::new(None)),
             tool_names,
-            opencode_session_id: Arc::new(RwLock::new(opencode_session_id)),
+            opencode_session_id: opencode_session_id_cell,
         };
 
         // Wait for MCP initialization
