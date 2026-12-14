@@ -1,5 +1,32 @@
 # Changelog — AgentGate
 
+## 0.3.66 — 2026-12-14
+
+### Bridge session longevity: true resume reuse + quota probe suppression
+- Root cause of cold spawns: the streaming bridge path captured the
+  CLI session id **before** consuming events (always `None` for fresh
+  spawns) and wiped the remembered id every turn, forcing a cold CLI
+  spawn with full system/tool/window overhead per HTTP round-trip
+  (measured: 15 one-second sessions/day on local-pc muse-ember,
+  `tokens_cache_read=0`, vs direct-CLI long sessions at ~97% cache).
+  Capture now happens after the stream completes successfully.
+- Reused persistent sessions refresh their TTL timestamp, so an
+  actively-used conversation is not evicted mid-flight; the existing
+  bounds are unchanged (cap `AGENTGATE_MAX_PERSISTENT_SESSIONS`
+  default 4, TTL from `keep_alive`, LRU/TTL eviction closes the child
+  tree via the guarded group kill).
+- Quota probe suppression: native, bridge, and streaming paths now
+  fail fast from quota state when the target model is still
+  quota-disabled (after the existing free-pool reroute attempt for
+  direct requests), instead of spawning upstream to rediscover the
+  exhaustion. Forwarded cluster requests surface the quota error
+  immediately so the master pre-commit buffer can retry elsewhere
+  without burning an upstream call.
+- `keep_alive` enablement now uses the parsed
+  `is_keep_alive()` semantics in all paths (was `is_some()`).
+- Verified on Windows and WSL-Linux (check --all-targets + 172 lib
+  tests) before tagging.
+
 ## 0.3.65 — 2026-12-14
 
 ### Routing failover hardening + raw tool-echo recovery

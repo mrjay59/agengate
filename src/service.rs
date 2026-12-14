@@ -2154,7 +2154,8 @@ impl ServiceRegistry {
         let mut context_retries: u32 = 0;
         // FIX-QUOTA-NO-SPAWN: reroute quota-disabled/free opencode models first;
         // fail fast only when final target is quota-disabled or pool is exhausted.
-        if provider_id == "opencode" {
+        {
+            if provider_id == "opencode" {
             let routed = self
                 .reroute_model_for_quota_with_session(&provider_id, &request.model, request.session_id.as_deref())
                 .await;
@@ -2168,13 +2169,15 @@ impl ServiceRegistry {
                 model = request.model.clone();
                 tracing::info!(model = %model, original_model = %original_model, provider_id = %provider_id, "call_provider_native_with: rerouted model before call");
             }
+            }
             let final_disabled = self.is_model_quota_disabled(&provider_id, &request.model).await;
-            if final_disabled && quota_failover_allowed(&request) {
+            if final_disabled {
                 crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                 return Err(AppError::QuotaExceeded {
                     reason: format!(
-                        "model '{}' is quota-disabled and no healthy free alternative is available",
-                        request.model
+                        "model '{}' (provider {}) is quota-disabled and no healthy alternative available",
+                        request.model,
+                        provider_id
                     ),
                     scope: "provider:model".to_string(),
                     reset_at: None,
@@ -2607,29 +2610,32 @@ impl ServiceRegistry {
         let permit = self.acquire_provider_permit(provider_id).await?;
 
         // Quota-aware model routing: disabled-quota models reroute to other free models, else 9router/free-forever.
-        if provider_id == "opencode" {
+        // FIX-QUOTA-ALL-PROVIDERS: check quota for any bridge provider, not just opencode.
+        {
             let original_disabled = self.is_model_quota_disabled(provider_id, &request.model).await;
-            let routed = self
-                .reroute_model_for_quota_with_session(provider_id, &request.model, request.session_id.as_deref())
-                .await;
-            if routed != request.model && quota_failover_allowed(&request) {
-                let sid = request.session_id.clone().unwrap_or_default();
-                if !sid.is_empty() {
-                    crate::provider::clear_cli_session_for_chain(&sid).await;
+            if provider_id == "opencode" {
+                let routed = self
+                    .reroute_model_for_quota_with_session(provider_id, &request.model, request.session_id.as_deref())
+                    .await;
+                if routed != request.model && quota_failover_allowed(&request) {
+                    let sid = request.session_id.clone().unwrap_or_default();
+                    if !sid.is_empty() {
+                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                    }
+                    request.agentgate_force_fresh_cli_session = true;
+                    request.model = routed;
                 }
-                request.agentgate_force_fresh_cli_session = true;
-                request.model = routed;
             }
             // FIX-QUOTA-NO-SPAWN: never spawn CLI for a model that is still
             // quota-disabled, or when pool exhausted to fallback.
             let final_disabled = self.is_model_quota_disabled(provider_id, &request.model).await;
-            if final_disabled && quota_failover_allowed(&request) {
+            if final_disabled {
                 drop(permit);
                 crate::metrics::init_metrics().record_error("quota_disabled", "no_spawn_guard");
                 return Err(AppError::QuotaExceeded {
                     reason: format!(
-                        "model '{}' is quota-disabled and no healthy free alternative is available",
-                        request.model
+                        "model '{}' (provider {}) is quota-disabled and no healthy alternative available",
+                        request.model, provider_id
                     ),
                     scope: "provider:model".to_string(),
                     reset_at: None,
@@ -3212,6 +3218,47 @@ impl ServiceRegistry {
 
         info!("stream_run_events START: provider='{}', model='{}'", provider_id, request.model);
         let (tx, rx) = mpsc::channel(128);
+
+        // FIX-QUOTA-NO-SPAWN (stream): never spawn upstream for a model our
+        // quota state already knows is exhausted. Direct requests first try
+        // the existing free-pool reroute; forwarded cluster requests surface
+        // the quota error immediately (master pre-commit buffer retries
+        // elsewhere) — either way no upstream call is burned on a known-dead
+        // model. Suppression hits are logged distinctly at debug level.
+        let mut request = request;
+        let mut final_disabled = self.is_model_quota_disabled(provider_id, &request.model).await;
+        if final_disabled && quota_failover_allowed(&request) && provider_id == "opencode" {
+            let routed = self
+                .reroute_model_for_quota_with_session(provider_id, &request.model, request.session_id.as_deref())
+                .await;
+            if routed != request.model {
+                if let Some(sid) = request.session_id.clone() {
+                    crate::provider::clear_cli_session_for_chain(&sid).await;
+                }
+                request.agentgate_force_fresh_cli_session = true;
+                request.model = routed;
+                final_disabled = self.is_model_quota_disabled(provider_id, &request.model).await;
+            }
+        }
+        if final_disabled {
+            tracing::debug!(
+                event = "bridge.spawn.suppressed.quota_disabled",
+                model = %request.model,
+                provider_id,
+                "Spawn suppressed: model quota state indicates quota_exhausted"
+            );
+            let _ = tx
+                .send(RunEvent::Error {
+                    message: format!(
+                        "model '{}' (provider {}) is quota-disabled and no healthy alternative available",
+                        request.model, provider_id
+                    ),
+                    code: Some("quota_exceeded".to_string()),
+                })
+                .await;
+            return (rx, Vec::new());
+        }
+
         let mut session_tool_names: Vec<String> = Vec::new();
 
         // Strip "agg/" gateway namespace prefix from model id

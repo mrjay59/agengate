@@ -1917,6 +1917,17 @@ impl BridgeCliProvider {
         sessions.insert(id, PersistentSession { session, created_at: now });
     }
 
+    /// FIX-SESSION-LONGEVITY: refresh a reused session's TTL timestamp so
+    /// an actively-used conversation is not evicted mid-flight by the
+    /// created_at-based TTL sweep. Count remains bounded by
+    /// max_persistent_sessions()/LRU in store_persistent_session.
+    async fn touch_persistent_session(&self, session_id: &str) {
+        let mut sessions = self.persistent_sessions.write().await;
+        if let Some(p) = sessions.get_mut(session_id) {
+            p.created_at = std::time::Instant::now();
+        }
+    }
+
     /// Sweep expired keep_alive sessions. Called periodically and on store.
     async fn sweep_expired_persistent_sessions(&self) {
         let mut sessions = self.persistent_sessions.write().await;
@@ -2318,7 +2329,7 @@ impl CliProvider for BridgeCliProvider {
         let session_id = request.session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
         
         // Check if we have a persistent session for this session_id
-        let keep_alive = self.keep_alive.is_some();
+        let keep_alive = self.is_keep_alive();
         let mut existing_session = if keep_alive {
             let sessions = self.persistent_sessions.read().await;
             sessions.get(&session_id).map(|p| p.session.clone())
@@ -2355,6 +2366,7 @@ impl CliProvider for BridgeCliProvider {
         ) = if let Some(existing) = existing_session {
             // Reuse existing persistent session
             tracing::info!(target: "bridge.cli", session_id = %session_id, "Reusing persistent session");
+            self.touch_persistent_session(&session_id).await;
             (existing, false, None, true)
         } else {
             // Register the MCP session before spawning so /_bridge/mcp/{id} is known
@@ -2743,7 +2755,7 @@ impl CliProvider for BridgeCliProvider {
         let session_id = request.session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
         
         // Check if we have a persistent session for this session_id
-        let keep_alive = self.keep_alive.is_some();
+        let keep_alive = self.is_keep_alive();
         let mut existing_session = if keep_alive {
             let sessions = self.persistent_sessions.read().await;
             sessions.get(&session_id).map(|p| p.session.clone())
@@ -2775,6 +2787,7 @@ impl CliProvider for BridgeCliProvider {
         ) = if let Some(existing) = existing_session {
             // Reuse existing persistent session
             tracing::info!(target: "bridge.cli", session_id = %session_id, "Reusing persistent session (stream)");
+            self.touch_persistent_session(&session_id).await;
             (existing, false, None, true)
         } else {
             // Register the MCP session before spawning so /_bridge/mcp/{id} is known
@@ -3085,13 +3098,6 @@ impl CliProvider for BridgeCliProvider {
             event_rx = merged_rx;
         }
 
-        // FIX-SESSION: capture the CLI conversation session id (e.g. `ses_...`)
-        // reported by the adapter and remember it for cross-turn resume via
-        // `--session`. Only for keep_alive flows (fresh sessions are transient).
-        let captured_cli_sid_stream = session.cli_session_id();
-        if keep_alive {
-            self.remember_opencode_session(&session_id, captured_cli_sid_stream.clone()).await;
-        }
 
         // Spawn a task to wait for completion in background (for session cleanup)
         let session_for_completion = session.clone();
@@ -3284,6 +3290,14 @@ impl CliProvider for BridgeCliProvider {
             Ok(())
         }.await;
 
+        // FIX-SESSION-LONGEVITY: capture the CLI session id AFTER the
+        // stream consumed events. Capturing before the loop yielded None
+        // for fresh spawns and wiped the remembered id every turn,
+        // forcing a cold CLI spawn per HTTP round-trip.
+        if keep_alive && streaming_result.is_ok() {
+            let captured = session_for_completion.cli_session_id();
+            self.remember_opencode_session(&session_id, captured).await;
+        }
         let done_sent_final = done_sent;
         let collected_content_final = collected_content.clone();
         let request_tools_for_cleanup = request_tools.clone();
