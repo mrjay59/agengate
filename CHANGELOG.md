@@ -1,5 +1,31 @@
 # Changelog — AgentGate
 
+## 0.3.75 — 2026-12-15
+
+### Effective-model pinning + fail-fast terminal errors + producer guard
+- Session effective-model pinning: the last successful model per
+  session is remembered (bounded store: cap 512, TTL 1h) and preferred
+  over the load-balancer pick when the requested model is
+  quota-disabled, so consecutive turns stay on the same model and
+  `ses_` resume + delta prompts can engage instead of alternating
+  original↔free-forever every turn. Pins record on successful stream
+  completion and non-stream bridge success.
+- Fail-fast terminal stream errors: when the internal failover chain
+  ends with no meaningful output, the last captured provider error is
+  surfaced immediately as a terminal `RunEvent::Error`
+  (`no_meaningful_output`) instead of leaving the API layer to burn
+  the 90s+120s first-token timers (the 210s silence incident).
+- Continuation producer guard: `wait_for_continuation` returns an
+  error (triggering replay fallback) without touching the child when
+  the event receiver was already taken by the stream loop, and
+  keep_alive sessions preserve their live CLI child instead of
+  killing it after a continuation timeout.
+- Analysis docs: `reports/STREAM_CONTINUATION_ANALYSIS.md`,
+  `reports/VERIFY-CONTINUATION-KILL.md`,
+  `reports/STREAM_TERMINAL_ERROR_FIX.md`.
+- Tests: 201 lib tests pass (2 new: pin store TTL/cap eviction,
+  reroute prefers pinned effective model).
+
 ## 0.3.74 — 2026-12-15
 
 ### Parser: recover textual tool calls from JSON text parts (raw-leak fix)

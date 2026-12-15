@@ -22,6 +22,70 @@ static GLOBAL_DONE_TIMEOUT_COUNT: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_ABORTED_DONE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_BLOCK_SHOWN: AtomicU64 = AtomicU64::new(0);
 
+/// FIX-MODEL-PIN: last successful model per AgentGate session ("effective
+/// model"). After a quota failover to free-forever succeeds, the next turn
+/// previously restarted at the requested model again (failing the same way,
+/// evicting the stored CLI session by model mismatch, full prompt resent
+/// cold). Preferring the pin lets consecutive turns start at the pinned
+/// model so ses_ resume and delta prompts engage. Bounded: cap 512, TTL 1h,
+/// evict oldest; in-memory only (restart loses pins).
+#[derive(Debug, Clone)]
+pub struct ModelPin {
+    pub model: String,
+    pub provider_id: String,
+    pub pinned_at_unix: u64,
+}
+
+pub const MODEL_PIN_TTL_SECS: u64 = 3600;
+pub const MODEL_PIN_CAP: usize = 512;
+
+#[derive(Debug, Default)]
+pub struct ModelPinStore {
+    entries: std::sync::RwLock<HashMap<String, ModelPin>>,
+}
+
+impl ModelPinStore {
+    pub fn record(&self, session_id: &str, model: &str, provider_id: &str) {
+        self.record_at(session_id, model, provider_id, ServiceRegistry::now_unix());
+    }
+
+    /// Test hook: explicit timestamp; `record` uses wall clock.
+    pub fn record_at(&self, session_id: &str, model: &str, provider_id: &str, at_unix: u64) {
+        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, p| p.pinned_at_unix + MODEL_PIN_TTL_SECS > at_unix);
+        if !map.contains_key(session_id) && map.len() >= MODEL_PIN_CAP {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, p)| p.pinned_at_unix)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                map.remove(&k);
+            }
+        }
+        map.insert(
+            session_id.to_string(),
+            ModelPin {
+                model: model.to_string(),
+                provider_id: provider_id.to_string(),
+                pinned_at_unix: at_unix,
+            },
+        );
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<ModelPin> {
+        self.get_at(session_id, ServiceRegistry::now_unix())
+    }
+
+    pub fn get_at(&self, session_id: &str, at_unix: u64) -> Option<ModelPin> {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .filter(|p| p.pinned_at_unix + MODEL_PIN_TTL_SECS > at_unix)
+            .cloned()
+    }
+}
+
 fn ms_since_epoch() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -449,6 +513,8 @@ pub struct ServiceRegistry {
     pub turn_timeout: Duration,
     /// Exponential backoff (ms) between timeout-retry attempts.
     pub timeout_retry_backoff_ms: Vec<u64>,
+    /// FIX-MODEL-PIN: per-session last-successful model pins.
+    pub model_pins: Arc<ModelPinStore>,
     /// Deadline for the first provider event on a streaming request
     /// (`[defaults] first_token_timeout_secs`, default 120 s).
     pub first_token_timeout: Duration,
@@ -558,6 +624,7 @@ impl ServiceRegistry {
                 Duration::from_secs(secs)
             },
             timeout_retry_backoff_ms: vec![50, 100, 200, 400, 800],
+            model_pins: Arc::new(ModelPinStore::default()),
             model_cache: RwLock::new(HashMap::new()),
             model_negative_cache: RwLock::new(HashMap::new()),
             model_cache_ttl: Duration::from_secs(if defaults.model_cache_ttl_secs == 0 {
@@ -888,6 +955,20 @@ impl ServiceRegistry {
         // load-spreading across healthy free models is explicitly requested again.
         if !disabled {
             return requested_model.to_string();
+        }
+        // FIX-MODEL-PIN: prefer this session's last successful model over the
+        // load-balancer pick so consecutive turns stay on the same model
+        // (enables ses_ resume + delta prompts instead of alternating).
+        if let Some(sid) = session_id {
+            if let Some(pin) = self.model_pins.get(sid) {
+                if pin.provider_id == provider_id
+                    && Self::quota_model_key(provider_id, &pin.model) != key
+                    && !self.is_model_quota_disabled(provider_id, &pin.model).await
+                {
+                    tracing::info!(event = "model.pin.preferred", session_id = %sid, requested = %requested_model, pinned = %pin.model, "using pinned effective model for session");
+                    return pin.model;
+                }
+            }
         }
         let reason = "quota_disabled";
         if let Some(m) = self
@@ -2827,6 +2908,9 @@ impl ServiceRegistry {
 
         match response {
             Ok(crate::provider::ProviderResponse::Success { content: text, reasoning, mut tool_calls, session_id, mcp_session_id, .. }) => {
+                if let Some(sid) = session_id.as_deref() {
+                    self.model_pins.record(sid, &model, provider_id);
+                }
                 // NOTE: ProviderResponse.session_id is the agentgate session
                 // id, NOT the CLI `ses_...` id. CLI session capture/resume is
                 // owned by the bridge provider (persistent_opencode_sessions);
@@ -3449,6 +3533,7 @@ impl ServiceRegistry {
             tokio::spawn(async move {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 let had_meaningful_output = Arc::new(AtomicBool::new(false));
+                let mut last_chain_err_message: Option<String> = None;
                 let mut quota_failover_attempts: u32 = 0;
         const MAX_QUOTA_FAILOVERS: u32 = 1;
                 let mut context_retries: u32 = 0;
@@ -3701,6 +3786,7 @@ impl ServiceRegistry {
                     };
 
                     if let Some(err_str) = captured_or_err {
+                        last_chain_err_message = Some(err_str.clone());
                         // FIX-CLIENT-DISCONNECT: when the SSE receiver is gone,
                         // the client already hung up. Retrying or failing over
                         // here would spawn yet another CLI child nobody reads,
@@ -3986,7 +4072,20 @@ impl ServiceRegistry {
                             })
                             .await;
                     } else {
-                        tracing::info!("provider stream DONE: model='{}'", model);
+                        if !had_meaningful_output.load(Ordering::Relaxed) {
+                            // Fail fast: failover chain ended with no output means the provider
+                            // error never reached the API layer (the 210s first-token timer burn).
+                            // Surface the last captured chain error as a terminal RunEvent::Error.
+                            let error_msg = if let Some(err) = last_chain_err_message {
+                                format!("provider stream failed: {}", err)
+                            } else {
+                                "provider stream completed without meaningful output".to_string()
+                            };
+                            tracing::warn!("provider stream DONE but no meaningful output: model='{}', error={}", model, error_msg);
+                            let _ = tx.send(RunEvent::Error { message: error_msg, code: Some("no_meaningful_output".to_string()) }).await;
+                        } else {
+                            tracing::info!("provider stream DONE: model='{}'", model);
+                        }
                     }
                     break;
                 }
@@ -4339,6 +4438,49 @@ mod http_router_tests {
             registry.select_execution_mode("unknown/model", false).await,
             ExecutionMode::Cli
         );
+    }
+
+    #[test]
+    fn model_pin_store_ttl_and_cap_eviction() {
+        let store = ModelPinStore::default();
+        store.record_at("s1", "opencode/9router/free-forever", "opencode", 1_000);
+        assert_eq!(
+            store.get_at("s1", 1_000 + MODEL_PIN_TTL_SECS - 1).expect("fresh pin").model,
+            "opencode/9router/free-forever"
+        );
+        assert!(store.get_at("s1", 1_000 + MODEL_PIN_TTL_SECS).is_none(), "expired pin");
+        for i in 0..=MODEL_PIN_CAP {
+            store.record_at(&format!("s{i}"), "m", "opencode", 2_000 + i as u64);
+        }
+        assert!(store.get_at("s0", 3_000).is_none(), "oldest evicted at cap");
+        assert!(store.get_at("s512", 3_000).is_some(), "newest retained");
+    }
+
+    #[tokio::test]
+    async fn reroute_prefers_pinned_effective_model() {
+        let registry = ServiceRegistry::new();
+        let now = ServiceRegistry::now_unix();
+        {
+            let mut st = registry.quota_state.write().await;
+            st.disable(
+                ServiceRegistry::quota_model_key("opencode", "opencode/big-pickle"),
+                QuotaDisabledModel {
+                    model: "opencode/big-pickle".to_string(),
+                    provider_id: "opencode".to_string(),
+                    disabled_at_unix: now,
+                    retry_after_unix: now + 600,
+                    reason: "quota_exhausted".to_string(),
+                    last_seen_quota_at: now,
+                    recheck_count: 0,
+                    source: "quota_exhausted".to_string(),
+                },
+            );
+        }
+        registry.model_pins.record("sess-pin-1", "opencode/9router/free-forever", "opencode");
+        let routed = registry
+            .reroute_model_for_quota_with_session("opencode", "opencode/big-pickle", Some("sess-pin-1"))
+            .await;
+        assert_eq!(routed, "opencode/9router/free-forever");
     }
 
     #[test]

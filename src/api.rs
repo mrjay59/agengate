@@ -1228,6 +1228,11 @@ async fn chat_completions(
             let _ = tx
                 .send(Ok(axum::response::sse::Event::default().data("[DONE]")))
                 .await;
+            if usage_error.is_none() {
+                if let Some(sid) = request_for_retry.session_id.as_deref() {
+                    registry_clone.model_pins.record(sid, &attempt_model, &usage_provider);
+                }
+            }
             record_stream_usage!(usage_error.take());
             crate::metrics::init_metrics().mark_run_ended();
             info!(event = "run.end", run_id = %stream_run_id, tool_calls = tool_calls_finished, prompt_tokens = usage_in, completion_tokens = usage_out, input_bytes = usage_in_bytes, output_bytes = usage_out_bytes);

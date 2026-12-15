@@ -95,6 +95,10 @@ impl BridgeProviderV2 for OpenCodeBridgeProvider {
         let spawn = |cfg: BridgeConfig| {
             let isolation = cfg.isolation.clone().unwrap_or_default();
             let tool_names: Vec<String> = cfg.tools.iter().map(|t| t.name.clone()).collect();
+            let keep_alive = cfg.keep_alive.as_deref().map(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                !t.is_empty() && !matches!(t.as_str(), "false" | "0" | "off" | "none")
+            }).unwrap_or(false);
             OpenCodeSession::spawn(
                 cfg,
                 client.clone(),
@@ -102,6 +106,7 @@ impl BridgeProviderV2 for OpenCodeBridgeProvider {
                 self.build_tool_disable_config(&isolation),
                 isolation,
                 tool_names,
+                keep_alive,
             )
         };
         let session = match spawn(config.clone()).await {
@@ -135,6 +140,7 @@ impl BridgeProviderV2 for OpenCodeBridgeProvider {
 /// OpenCode CLI session that manages the CLI process and MCP communication
 struct OpenCodeSession {
     client: Arc<BridgeClient>,
+    pub keep_alive: bool,
     profile: BridgeProfile,
     session_id: String,
     child: Arc<Mutex<Option<Child>>>,
@@ -199,6 +205,7 @@ impl OpenCodeSession {
         tool_disable_config: Value,
         isolation_config: IsolationConfig,
         tool_names: Vec<String>,
+        keep_alive: bool,
     ) -> Result<Self> {
         let session_id = config
             .session_id
@@ -621,6 +628,7 @@ impl OpenCodeSession {
             workdir,
             continuation_tx: Arc::new(Mutex::new(None)),
             tool_names,
+            keep_alive,
             opencode_session_id: opencode_session_id_cell,
         };
 
@@ -1606,7 +1614,15 @@ impl BridgeSession for OpenCodeSession {
 
         // Take the event receiver (put back by wait_for_completion)
         let mut rx_guard = self.event_rx.lock().await;
-        if let Some(mut rx) = rx_guard.take() {
+        let Some(mut rx) = rx_guard.take() else {
+            // Receiver was taken by the stream loop (stream mode): this
+            // producer cannot read continuation events. Return an error so
+            // the caller falls back to replay WITHOUT touching the child
+            // (killing it here would sever the live stream).
+            warn!(target: "continuation.producer", session_id = %self.session_id, "No event_rx to wait for continuation; returning error to trigger replay");
+            return Err(anyhow!("provider_error: continuation receiver unavailable (stream mode)"));
+        };
+        {
             let mut parser = ReasoningParser::new();
             parser.with_client_tools(
                 self.tool_names.iter().cloned()
@@ -1664,7 +1680,11 @@ impl BridgeSession for OpenCodeSession {
 
         // Wait for process exit (CLI should exit after sending continuation output)
         let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
+        if self.keep_alive {
+            // Persistent CLI session: keep the live child for reuse instead
+            // of waiting for / killing it after a continuation timeout.
+            warn!(target: "continuation.producer", session_id = %self.session_id, "keep_alive session: preserving live CLI child after continuation");
+        } else if let Some(mut child) = child_guard.take() {
             let pid = child.id();
             match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
                 Ok(Ok(status)) => debug!("OpenCode process exited with status: {}", status),
