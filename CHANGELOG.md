@@ -1,5 +1,20 @@
 # Changelog — AgentGate
 
+## 0.3.74 — 2026-12-15
+
+### Parser: recover textual tool calls from JSON text parts (raw-leak fix)
+- The OpenCode JSONL `text` part path only scrubbed leaked tool-call
+  lines (dropping them) and never ran recovery, so model-emitted
+  textual calls like `agentgate_Glob({"pattern":"/market.kt"})`
+  either leaked as raw assistant text or vanished without executing.
+  The text branch now recovers each line via
+  `try_recover_tool_call` (which strips `agentgate_`/`agentgate__`
+  MCP namespace prefixes and resolves canonical registered names)
+  into structured `ToolCalls`, emitting the remaining prose as text
+  in order. Malformed lines remain suppressed (defense in depth).
+  Verified by new unit test over a JSON text part containing prose
+  plus two `agentgate_Glob(...)` lines.
+
 ## 0.3.73 — 2026-12-15
 
 ### Bridge tool-call holds: TTL aligned to 600s + wait observability

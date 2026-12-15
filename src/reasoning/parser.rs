@@ -84,6 +84,11 @@ fn is_textual_tool_leak_line(line: &str) -> bool {
                 .strip_prefix("agentgate__")
                 .or_else(|| lower.strip_prefix("agentgate_"))
                 .unwrap_or(&lower);
+            // Defense in depth: suppress all agentgate_ prefixed names regardless of tool_ish status.
+            // This catches malformed tool calls that try_recover_tool_call() misses.
+            if deprefixed.starts_with("agentgate_") || name.to_ascii_lowercase().starts_with("agentgate_") {
+                return true;
+            }
             let known_tool_ish = is_tool_ish_name(name) || is_tool_ish_name(deprefixed);
             if known_tool_ish {
                 return true;
@@ -752,12 +757,33 @@ impl ReasoningParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
-                let text = scrub_tool_trace_text(&normalize_line_endings(text));
-                if text.is_empty() {
-                    return Vec::new();
-                }
+                // Recover textual function calls embedded in the text part
+                // (e.g. agentgate_Glob({...})) into structured ToolCalls
+                // instead of dropping/leaking them as assistant text.
+                // Scrub runs on the remaining prose at flush time only.
+                let normalized = normalize_line_endings(text);
                 let mut events = self.end_reasoning();
-                events.push(RunEvent::Text { text });
+                let mut text_buf: Vec<String> = Vec::new();
+                for line in normalized.lines() {
+                    if let Some(recovered) = self.try_recover_tool_call(line.trim()) {
+                        if !text_buf.is_empty() {
+                            let cleaned = scrub_tool_trace_text(&text_buf.join("\n"));
+                            text_buf.clear();
+                            if !cleaned.trim().is_empty() {
+                                events.push(RunEvent::Text { text: cleaned });
+                            }
+                        }
+                        events.extend(recovered);
+                    } else {
+                        text_buf.push(line.to_string());
+                    }
+                }
+                if !text_buf.is_empty() {
+                    let cleaned = scrub_tool_trace_text(&text_buf.join("\n"));
+                    if !cleaned.trim().is_empty() {
+                        events.push(RunEvent::Text { text: cleaned });
+                    }
+                }
                 events
             }
             // OpenCode/flint: `{"type":"reasoning","part":{"type":"reasoning","text":"..."}}`.
@@ -1308,6 +1334,21 @@ mod tests {
         if let RunEvent::ToolCalls { calls } = tc {
             assert_eq!(calls[0].function.name, "Read");
         }
+    }
+
+    #[test]
+    fn opencode_json_text_part_recovers_agentgate_tool_call() {
+        let mut p = ReasoningParser::new();
+        p.with_client_tools(vec!["Glob".to_string()]);
+        let leaked = "checking files\nagentgate_Glob({\"pattern\":\"/market.kt\"})\nagentgate_Glob({\"pattern\":\"/transaction.xml\"})";
+        let line = format!("{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":{}}}}}", serde_json::to_string(leaked).unwrap());
+        let out = p.parse_line(&line);
+        let calls: Vec<_> = out.iter().filter_map(|e| match e { RunEvent::ToolCalls { calls } => Some(calls.clone()), _ => None }).flatten().collect();
+        assert_eq!(calls.len(), 2, "both textual calls recovered: {out:?}");
+        assert!(calls.iter().all(|c| c.function.name == "Glob"));
+        let text: String = out.iter().filter_map(|e| match e { RunEvent::Text { text } => Some(text.as_str()), _ => None }).collect();
+        assert!(text.contains("checking files"), "prose preserved: {text}");
+        assert!(!text.contains("agentgate_Glob"), "raw call must not leak as text: {text}");
     }
 
     #[test]

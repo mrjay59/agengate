@@ -55,6 +55,7 @@
 | Request timeout for **streaming** requests | ❌ Not applied | By design — SSE streams and valid tool loops never cut (B7). Documented gap. |
 | Generic tool negotiation across UIs | ❌ Not implemented | No common protocol for client↔gateway tool discovery beyond current static config. |
 | `execCommand` E2E with full client | 🔄 Partial | Bridge side works (`bridge.call_held tool=execCommand`), needs full client round-trip test with tool-result. See `C:\Users\EDN\AppData\Local\Temp\opencode\ag-e2e\E2E_REPORT.md`. |
+| Stream-mode tool continuation resolves | 📝 Documented (replay by-design) | Live continuation producer is broken: `event_rx` already taken + CLI killed on timeout. Replay is the de-facto mechanism. See `reports/STREAM_CONTINUATION_ANALYSIS.md` + `src/provider.rs` comments. |
 
 ---
 
