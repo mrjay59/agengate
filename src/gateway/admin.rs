@@ -64,6 +64,20 @@ pub fn authorize(headers: &HeaderMap) -> Result<(), Response> {
         })
         .unwrap_or_default();
 
+    // Portal-originated admin calls carry only the HttpOnly `ag_portal` cookie.
+    // The JS frontend cannot read the underlying token, so a live portal session
+    // whose scopes contain admin or * authenticates these calls directly.
+    // CSRF for cookie-authenticated mutations is enforced by the router middleware
+    // in `main.rs`. Fails closed: session without admin scope falls through to
+    // the Bearer/env checks below.
+    if provided.is_empty() {
+        if let Some(session_data) = crate::portal::get_session_data_from_headers(headers) {
+            if session_data.scopes.iter().any(|s| s == "*" || s == "admin") {
+                return Ok(());
+            }
+        }
+    }
+
     if keys.is_empty() {
         let dev_allowed = std::env::var("AGENTGATE_ADMIN_ALLOW_NO_AUTH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -697,6 +711,65 @@ pub async fn gateway_status(headers: HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderMap;
+    // Serialize tests that mutate process env vars; cargo runs tests in parallel.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn authorize_with_valid_portal_admin_cookie_passes() {
+        let session_id = crate::portal::new_session("test-admin-token".to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_str(&format!("ag_portal={session_id}")).unwrap(),
+        );
+        assert!(authorize(&headers).is_ok());
+    }
+
+    #[test]
+    fn authorize_with_portal_cookie_no_admin_scope_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // Create a real session (has admin scope), then manually strip the scope
+        let session_id = crate::portal::new_session("test-token".to_string());
+        crate::portal::portal_sessions().get_mut(&session_id).map(|mut s| {
+            s.scopes = vec!["user".to_string()];
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_str(&format!("ag_portal={session_id}")).unwrap(),
+        );
+        let err = authorize(&headers).unwrap_err();
+        assert!(matches!(err.status(), StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED));
+    }
+
+    // ponytail: env-mutating cases combined in one test to avoid parallel-test env races.
+    #[test]
+    fn authorize_no_credentials_403_and_bearer_admin_key_works() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let keys = ["AGENTGATE_ADMIN_API_KEYS", "AGENTGATE_ADMIN_API_KEY", "AGENTGATE_ADMIN_KEY", "AGENTGATE_ADMIN_ALLOW_NO_AUTH"];
+        let saved: Vec<Option<String>> = keys.iter().map(|k| std::env::var(k).ok()).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        // No credentials + no admin keys configured (keystore empty in test env) => 403 fail-closed.
+        let err = authorize(&HeaderMap::new()).unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        // Bearer admin key still works (path unchanged).
+        std::env::set_var("AGENTGATE_ADMIN_API_KEYS", "test-bearer-key");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str("Bearer test-bearer-key").unwrap(),
+        );
+        assert!(authorize(&headers).is_ok());
+        for (k, v) in keys.iter().zip(saved) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
 
     #[test]
     fn merge_patch_updates_nested_objects() {

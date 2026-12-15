@@ -1,5 +1,22 @@
 # Changelog — AgentGate
 
+## 0.3.70 — 2026-12-15
+
+### Portal UI redesign + gateway admin accepts portal session cookie
+- Portal frontend redesigned as a dark glassmorphism single-file UI
+  (AionUI skills): polished login page, richer node/provider cards with
+  loading/empty/error states, responsive grid.
+- Traffic animation fixed: the old loop iterated `Map.forEach` as
+  `(value, index, array)`, producing NaN angles so node circles never
+  drew. Nodes now get stable sorted angles, SSE node records merge
+  instead of being overwritten by partial event payloads, and packets
+  travel master↔node with per-event-type coloring/flashes.
+- Providers page now populates: `gateway::admin::authorize` accepts a
+  valid portal session cookie (`ag_portal`, scopes admin/*) in addition
+  to Bearer admin keys (fail-closed otherwise), so portal-originated
+  admin calls authenticate; keys list shape `{keys,total}` unwrapped
+  in the UI. Providers render as cards (type/enabled/models/details).
+
 ## 0.3.69 — 2026-12-14
 
 ### Fix node5 restart flap: procps `kill` mis-parse self-SIGTERM
