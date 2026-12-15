@@ -248,9 +248,77 @@ async fn combo_mode_resolver() -> impl Fn(&str) -> Option<ExecutionMode> {
 
 // ---- providers -----------------------------------------------------------
 
-pub async fn list_providers(headers: HeaderMap, State(_registry): State<Arc<ServiceRegistry>>) -> Response {
-    if let Err(response) = authorize(&headers) { return response; }
-    ok(Value::Array(state().list_providers().await.iter().map(|p| p.public_value()).collect()))
+fn merge_provider_list(gateway: Vec<Value>, config: &[crate::config::ProviderConfig]) -> Vec<Value> {
+    let mut providers = gateway;
+    let mut ids: std::collections::HashSet<String> = providers
+        .iter()
+        .filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+
+    for cfg in config {
+        if ids.contains(&cfg.id) {
+            continue;
+        }
+        let mode = if cfg.provider_type.contains("http") || cfg.mode == "http" {
+            "http"
+        } else {
+            "cli"
+        };
+        // Normalisasi: 'type' → mode (http/cli) untuk UI card branch; 'provider_kind' ← raw provider_type asli
+        let entry = serde_json::json!({
+            "id": cfg.id,
+            "name": cfg.id,
+            "type": mode,                          // <-- normalisasi (http/cli)
+            "mode": mode,
+            "provider_kind": cfg.provider_type,   // <-- asli, dipakai untuk ref/discovery
+            "enabled": cfg.enabled,               // <-- dari config, bukan hardcoded true
+            "base_url": cfg.base_url,
+            "auth_type": cfg.auth_type,
+            "api_key_env": cfg.api_key_env.as_deref(),
+            "default_model": cfg.default_model,
+            "models": cfg.models,
+            "bin": cfg.bin.as_deref(),
+            "transport": cfg.transport.as_deref(),
+            "source": "config"
+        });
+        providers.push(entry);
+        ids.insert(cfg.id.clone());
+    }
+    // Alias untuk entry gateway (state list): source="gateway" + type normalisasi ke mode (http/cli)
+    // agar kartu UI portal bisa branch pada type==='http'/ 'cli' secara konsisten.
+    for p in &mut providers {
+        if p.get("source").and_then(|v| v.as_str()) == Some("gateway") || p.get("source").is_none() {
+            // Ini entry gateway (state), bukan config
+            if let Some(obj) = p.as_object_mut() {
+                let mode = obj
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        if let Some(k) = obj.get("provider_kind").or_else(|| obj.get("kind")).and_then(|v| v.as_str()) {
+                            Some(if k.contains("http") { "http".to_string() } else { "cli".to_string() })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(m) = mode {
+                    obj.insert("type".to_string(), Value::String(m));
+                }
+                obj.insert("source".to_string(), Value::String("gateway".to_string()));
+            }
+        }
+    }
+    providers
+}
+
+pub async fn list_providers(headers: HeaderMap, State(registry): State<Arc<ServiceRegistry>>) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return response;
+    }
+    let gateway_providers: Vec<Value> = state().list_providers().await.iter().map(|p| p.public_value()).collect();
+    let config = registry.config.read().await;
+    let merged = merge_provider_list(gateway_providers, &config.provider);
+    ok(Value::Array(merged))
 }
 
 pub async fn get_provider(headers: HeaderMap, Path(id): Path<String>) -> Response {
@@ -788,5 +856,19 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secrex"));
         assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[test]
+    fn test_merge_provider_list() {
+        let gateway = vec![serde_json::json!({"id": "g1", "mode": "cli"})];
+        let config = vec![
+            crate::config::ProviderConfig { id: "g1".to_string(), ..Default::default() },
+            crate::config::ProviderConfig { id: "c1".to_string(), provider_type: "http_openai_compatible".to_string(), ..Default::default() },
+        ];
+        let merged = merge_provider_list(gateway, &config);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["id"], "g1");
+        assert_eq!(merged[1]["id"], "c1");
+        assert_eq!(merged[1]["mode"], "http");
     }
 }

@@ -1,5 +1,27 @@
 # Changelog — AgentGate
 
+## 0.3.71 — 2026-12-15
+
+### Providers populated in portal + resume-fallback content safety + traffic table
+- Gateway admin `list_providers` now merges config providers
+  (`agentgate.toml [[provider]]`) with gateway-store providers
+  (dedup by id, gateway wins; type normalized to cli/http; `enabled`
+  from config; `source` = gateway|config; secrets never emitted), so
+  the portal Providers page populates on master where providers live
+  in config, not in `gateway.json`.
+- Resume safety: after spawning, the provider recomputes effective
+  resume state by comparing the session's captured CLI session id
+  against the requested one. A fresh fallback spawn (resume failed
+  in the factory) now renders the full history instead of a delta
+  tail a fresh CLI session cannot contextualize; logged as
+  `bridge.cli_session.resume_failed_fallback`.
+- Portal traffic page: canvas paint colors are literal palette values
+  (CSS `var()` is invalid for canvas styles and rendered the whole
+  animation black-on-dark), the animation loop is single-chain
+  guarded, and a live outbound table (Waktu/Event/Tujuan/Model/
+  Session/Detail, newest-first capped at 100) records every routing
+  event including `http-failover` shown as 9router (master failover).
+
 ## 0.3.70 — 2026-12-15
 
 ### Portal UI redesign + gateway admin accepts portal session cookie

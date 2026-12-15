@@ -93,9 +93,31 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::{mpsc, RwLock};
 use uuid;
 
-/// Determine if a provider is native (model-api) rather than cli-agent
-pub fn is_native_provider(provider_id: &str) -> bool {
-    provider_id == "ollama"
+/// Decide whether to include the full history when resuming a CLI session.
+/// Returns true if we should perform a full-history replay, false if we only send the delta.
+pub(crate) fn should_perform_full_history_replay(
+    expected_cli_sid: Option<&str>,
+    captured_cli_sid: Option<&str>,
+) -> bool {
+    // If we have no expectation or the session ID doesn't match the one we captured,
+    // we cannot safely assume the CLI has the context, so we must replay full history.
+    match (expected_cli_sid, captured_cli_sid) {
+        (Some(expected), Some(captured)) if expected == captured => false, // Match: delta only
+        _ => true, // Mismatch or missing: full replay required
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_perform_full_history_replay() {
+        assert!(!should_perform_full_history_replay(Some("ses_1"), Some("ses_1")), "Matching IDs should not replay full history");
+        assert!(should_perform_full_history_replay(Some("ses_1"), Some("ses_2")), "Mismatching IDs must replay full history");
+        assert!(should_perform_full_history_replay(Some("ses_1"), None), "Missing captured ID must replay full history");
+        assert!(should_perform_full_history_replay(None, Some("ses_1")), "Missing expected ID must replay full history");
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2533,7 +2555,18 @@ impl CliProvider for BridgeCliProvider {
                 }
             }
 
-            let resumed = resume_cli_sid.is_some();
+            // Effective resume: only counts if the spawned session actually
+            // carries the requested CLI session id. A fresh fallback spawn
+            // (resume failed in the factory) starts with no captured id, so
+            // the full history must be replayed instead of a delta tail.
+            let captured_at_spawn = session.cli_session_id();
+            let resumed = !should_perform_full_history_replay(
+                resume_cli_sid.as_deref(),
+                captured_at_spawn.as_deref(),
+            );
+            if resume_cli_sid.is_some() && !resumed {
+                tracing::info!(event = "bridge.cli_session.resume_failed_fallback", session_id = %session_id, model = %model, "CLI session resume fell back to fresh spawn; sending full history replay");
+            }
             (session, keep_alive, mcp_session_id, resumed)
         };
 
@@ -2946,7 +2979,18 @@ impl CliProvider for BridgeCliProvider {
                 }
             }
 
-            let resumed = resume_cli_sid.is_some();
+            // Effective resume: only counts if the spawned session actually
+            // carries the requested CLI session id. A fresh fallback spawn
+            // (resume failed in the factory) starts with no captured id, so
+            // the full history must be replayed instead of a delta tail.
+            let captured_at_spawn = session.cli_session_id();
+            let resumed = !should_perform_full_history_replay(
+                resume_cli_sid.as_deref(),
+                captured_at_spawn.as_deref(),
+            );
+            if resume_cli_sid.is_some() && !resumed {
+                tracing::info!(event = "bridge.cli_session.resume_failed_fallback", session_id = %session_id, model = %model, "CLI session resume fell back to fresh spawn; sending full history replay");
+            }
             (session, keep_alive, mcp_session_id, resumed)
         };
 

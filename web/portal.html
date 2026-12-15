@@ -323,6 +323,11 @@ canvas#traffic {
 }
 .canvas-wrap{position:relative}
 
+/* Traffic table */
+.traffic-table-wrap{max-height:340px;overflow:auto}
+#trafficTable td{white-space:nowrap}
+#trafficTable td:last-child{white-space:normal;word-break:break-word}
+
 /* Live badge */
 .live-badge{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:500;}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);animation:blink 1.2s infinite ease-in-out;}
@@ -441,6 +446,18 @@ canvas#traffic {
                 </div>
             </div>
             <div class="canvas-wrap"><canvas id="traffic"></canvas></div>
+            <div class="card" style="margin-top:20px;padding:0;overflow:hidden">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 16px">
+                    <h3 style="margin:0">live outbound</h3>
+                    <span class="small" id="trafficCount">0 baris</span>
+                </div>
+                <div class="traffic-table-wrap">
+                    <table id="trafficTable">
+                        <thead><tr><th>Waktu</th><th>Event</th><th>Tujuan</th><th>Model</th><th>Session</th><th>Detail</th></tr></thead>
+                        <tbody id="trafficBody"><tr><td colspan="6" class="small">menunggu event…</td></tr></tbody>
+                    </table>
+                </div>
+            </div>
             <div class="grid" style="margin-top:20px;">
                 <div class="card">
                     <h3>legenda</h3>
@@ -550,7 +567,7 @@ canvas#traffic {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px">
                 <h2>one-click update</h2>
                 <div class="row" style="gap:8px">
-                    <input id="updVersion" type="text" placeholder="0.3.70" value="0.3.70">
+                    <input id="updVersion" type="text" placeholder="0.3.71" value="0.3.71">
                     <button class="primary" id="btnUpdateAll">update semua node</button>
                     <button class="danger" id="btnUpdateCancel" style="display:none">batal</button>
                 </div>
@@ -578,11 +595,21 @@ const CSRF_HEADERS = {'X-Portal-CSRF': '1'};
 let sse = null, sseBackoff = 1000;
 let sseNodes = new Map(); // Stores node data from SSE, augmented with display info
 let inflightTarget = {}; // For inflight visualization
-let ctx = null, canvas = null, width = 0, height = 0, packets = [], animId;
+let ctx = null, canvas = null, width = 0, height = 0, packets = [], animId = null, animRunning = false;
 let trafficInitialized = false; // Flag to prevent multiple init
+let trafficRows = []; // newest-first capped 100 — traffic table
+// ponytail: literal palette for canvas (CSS var() invalid in canvas paint), cached from :root
+const PAL = { accent:'#38bdc8', accent2:'#0ea5b0', ok:'#2fd68f', warn:'#f59e0b', bad:'#fb7185', text:'#e8f1f8', dim:'#9fb3c8' };
 
 const pages = document.querySelectorAll('.page');
 function show(pageId) {
+    function toast(message, isError = false) {
+        const t = document.getElementById('toast');
+        t.textContent = message;
+        t.className = 'toast ' + (isError ? 'error' : 'show');
+        setTimeout(() => { t.className = t.className.replace('show', ''); }, 3000);
+    }
+    function showErr(message) { toast(message, true); }
     pages.forEach(p => p.classList.add('hidden'));
     document.getElementById('page-' + pageId).classList.remove('hidden');
     document.querySelectorAll('nav a').forEach(a => a.classList.toggle('active', a.dataset.page === pageId));
@@ -594,11 +621,41 @@ function show(pageId) {
         resizeCanvas(); // Ensure canvas is resized if already initialized
     }
 }
-function toast(m) {
-    const t = document.getElementById('toast');
-    t.textContent = m;
-    t.style.display = 'block';
-    setTimeout(() => t.style.display = 'none', 3000);
+function escapeHtml(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function fmtTs() {
+    const d = new Date();
+    return d.toLocaleTimeString('id-ID', { hour12: false });
+}
+// Ponytail: outbound traffic table logger (newest-first, cap 100).
+function addTrafficRow(ev) {
+    const tbody = document.getElementById('trafficBody');
+    const placeholder = tbody.querySelector('tr td[colspan]');
+    if (placeholder) { tbody.innerHTML = ''; }
+    const tr = document.createElement('tr');
+    const event = ev.event || ev.type || '-';
+    const tujuan = event === 'http-failover' ? '9router (master failover)'
+        : (ev.target || ev.node_id || '-');
+    const model = ev.model || ev.model_id || ev.modelName || '-';
+    const session = ev.session_id || ev.session || '-';
+    const detail = ev.status != null ? ev.status
+        : ev.error != null ? ev.error
+        : ev.reason != null ? ev.reason
+        : ev.inflight != null ? 'inflight=' + ev.inflight
+        : '-';
+    tr.innerHTML = '<td>' + escapeHtml(fmtTs()) + '</td>'
+        + '<td><span class="badge" style="font-weight:700">' + escapeHtml(event) + '</span></td>'
+        + '<td>' + escapeHtml(tujuan) + '</td>'
+        + '<td class="small">' + escapeHtml(model) + '</td>'
+        + '<td class="small">' + escapeHtml(session) + '</td>'
+        + '<td class="small">' + escapeHtml(detail) + '</td>';
+    tbody.insertBefore(tr, tbody.firstChild);
+    while (tbody.children.length > 100) tbody.removeChild(tbody.lastChild);
+    const c = document.getElementById('trafficCount');
+    if (c) c.textContent = (tbody.children.length) + ' baris';
 }
 function api(path, opts = {}) {
     const h = {...CSRF_HEADERS, ...opts.headers};
@@ -657,7 +714,7 @@ async function logout() {
         document.getElementById('userInfo').textContent = 'anonim';
         document.getElementById('btnLogout').style.display = 'none';
         show('login');
-        toast('berhasil keluar');
+        toast('berhasil keluar', false);
         // Clear nodes and traffic state on logout
         sseNodes.clear();
         packets = [];
@@ -665,7 +722,7 @@ async function logout() {
         if (animId) { cancelAnimationFrame(animId); animId = null; }
         trafficInitialized = false;
     } catch (e) {
-        toast('gagal keluar: ' + e.message);
+        toast('gagal keluar: ' + e.message, true);
     }
 }
 function showErr(id, m) {
@@ -775,7 +832,7 @@ async function nodeAction(id, act) {
     if (!confirm(`${act === 'drain' ? 'Nonaktifkan' : 'Aktifkan'} node ini?`)) return;
     try {
         await api(`/internal/cluster/nodes/${encodeURIComponent(id)}/${act}`, { method: 'POST' });
-        toast(act + ' terkirim');
+        toast(act + ' terkirim', false);
         loadNodes();
     } catch (e) {
         toast('gagal: ' + e.message);
@@ -803,11 +860,14 @@ function initTraffic() {
 function resizeCanvas() {
     if (!canvas || !canvas.parentElement) return;
     canvas.width = canvas.parentElement.clientWidth;
-    canvas.height = 480; // Fixed height
+    canvas.height = canvas.parentElement.clientHeight; // Fixed: use actual parent height instead of 480
     width = canvas.width;
     height = canvas.height;
-    // Redraw immediately after resize to avoid blank canvas
-    if (ctx) animLoop(true); // Pass true to force immediate redraw
+    // Redraw immediately after resize without spawning duplicate loops
+    if (ctx) {
+        ctx.fillStyle = '#0a0f1e';
+        ctx.fillRect(0, 0, width, height);
+    }
 }
 
 function connectSse() {
@@ -864,13 +924,16 @@ function handleSse(ev) {
         return;
     }
 
-    if (t === 'update.progress' || t === 'update-progress') { renderUpdateProgress(ev); return; }
+    if (t === 'update.progress' || t === 'update-progress') { addTrafficRow(ev); renderUpdateProgress(ev); return; }
+    if (t === 'selected' || t === 'retry' || t === 'http-failover' || t === 'precommit-reject' || t === 'quota-notice' || t === 'update.done') {
+        addTrafficRow(ev);
+    }
     if (t === 'update.done') {
         const b = document.getElementById('btnUpdateAll');
         b.style.display = '';
         b.disabled = false;
         document.getElementById('btnUpdateCancel').style.display = 'none';
-        toast('update selesai' + (ev.cancelled ? ' (dibatalkan)' : ''));
+        toast('update selesai' + (ev.cancelled ? ' (dibatalkan)' : ''), false);
         loadUpdateNodes();
         return;
     }
@@ -960,13 +1023,15 @@ function addPacket(targetNodeId, type, isReturn) {
         dur: isReturn ? 70 : 100, // Duration in frames
         type: type,
         nodeId: targetNodeId,
-        color: type === 'return' ? 'var(--bad)' : (type === 'failover' ? 'var(--warn)' : 'var(--accent)')
+        color: type === 'return' ? PAL.bad : (type === 'failover' ? PAL.warn : PAL.accent)
     });
 }
 
 // Modified animLoop
 function animLoop(forceRedraw = false) {
+    if (animRunning && !forceRedraw) return; // single rAF chain only
     if (!ctx) { animId = requestAnimationFrame(() => animLoop()); return; } // Ensure ctx is ready
+    animRunning = true;
 
     if (!forceRedraw) { // Only clear if not a forced redraw (e.g., from resize)
         ctx.clearRect(0, 0, width, height);
@@ -978,9 +1043,9 @@ function animLoop(forceRedraw = false) {
     // Draw Master node
     ctx.beginPath();
     ctx.arc(masterX, masterY, 20, 0, Math.PI * 2); // Larger master
-    ctx.fillStyle = 'var(--accent)';
+    ctx.fillStyle = PAL.accent;
     ctx.fill();
-    ctx.fillStyle = 'var(--text)';
+    ctx.fillStyle = PAL.text;
     ctx.font = '14px system-ui';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -1009,18 +1074,18 @@ function animLoop(forceRedraw = false) {
         const pct = n.max_inflight ? Math.round((n.inflight / Math.max(1, n.max_inflight)) * 100) : 0;
         ctx.beginPath();
         ctx.arc(nodeX, nodeY, 16, -Math.PI / 2, -Math.PI / 2 + (pct / 100) * Math.PI * 2);
-        ctx.strokeStyle = pct > 80 ? 'var(--bad)' : 'var(--accent)';
+        ctx.strokeStyle = pct > 80 ? PAL.bad : PAL.accent;
         ctx.lineWidth = 3;
         ctx.stroke();
 
         // Draw node ID text
-        ctx.fillStyle = 'var(--text)';
+        ctx.fillStyle = PAL.text;
         ctx.font = '11px system-ui';
         ctx.fillText(String(n.id).slice(0, 8), nodeX, nodeY + 24);
 
         // Draw flash effect
         if (props.flash && (Date.now() - props.flash.timestamp < 800)) {
-            const flashColor = props.flash.type === 'warn' ? 'var(--warn)' : (props.flash.type === 'bad' ? 'var(--bad)' : 'var(--accent)');
+            const flashColor = props.flash.type === 'warn' ? PAL.warn : (props.flash.type === 'bad' ? PAL.bad : PAL.accent);
             ctx.beginPath();
             ctx.arc(nodeX, nodeY, 20, 0, Math.PI * 2);
             ctx.strokeStyle = flashColor;
@@ -1053,6 +1118,7 @@ function animLoop(forceRedraw = false) {
         return true;
     });
 
+    animRunning = false;
     animId = requestAnimationFrame(() => animLoop());
 }
 
@@ -1119,9 +1185,9 @@ document.getElementById('frmCreateKey').onsubmit = async e => {
         // closeModal('modalKeyCreate'); // Don't close immediately, let user copy secret
         openModal('modalKeyCreate'); // Re-open to keep it visible with secret
         loadKeys();
-        toast('kunci dibuat — salin secret sekarang');
+        toast('kunci dibuat — salin secret sekarang', false);
     } catch (err) {
-        toast('gagal membuat kunci: ' + err.message);
+        toast('gagal membuat kunci: ' + err.message, true);
     }
 };
 function splitCsv(s) { return s ? s.split(',').map(x => x.trim()).filter(Boolean) : []; }
@@ -1132,14 +1198,14 @@ async function keyUsage(id) {
         document.getElementById('usageLog').textContent = JSON.stringify(u, null, 2);
         openModal('modalKeyUsage');
     } catch (e) {
-        toast('gagal memuat usage: ' + e.message);
+        toast('gagal memuat usage: ' + e.message, true);
     }
 }
 async function keyRevoke(id) {
     if (!confirm('revoke kunci ' + id + '?')) return;
     try {
         await api(`/admin/keys/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
-        toast('dikabur');
+        toast('dikabur', false);
         loadKeys();
     } catch (e) {
         toast('gagal: ' + e.message);
@@ -1192,10 +1258,11 @@ function renderProviders(list) {
         const modelsDisplay = (p.models && p.models.length) ? p.models.join(', ') : '-';
         const modelsCount = (p.models && p.models.length) ? `(${p.models.length} model)` : '';
         const enabledBadge = p.enabled ? '<span class="badge ok">aktif</span>' : '<span class="badge bad">nonaktif</span>';
-        const typeBadge = `<span class="badge inline">${escape(p.type || 'cli')}</span>`;
+        const typeDisplay = p.type === 'http' || p.mode === 'http' ? 'http' : 'cli';
+        const typeBadge = `<span class="badge inline">${escape(typeDisplay)}</span>`;
 
         let details = '';
-        if (p.type === 'http') {
+        if (typeDisplay === 'http') {
             details = `<div class="small">URL: ${escape(p.base_url || '-')}</div>
                        <div class="small">Auth: ${escape(p.auth_type || 'none')}</div>`;
         } else { // cli
@@ -1252,14 +1319,14 @@ async function editProvider(id) {
                 }
             }
         }
-        document.getElementById('provType').value = p.type || 'cli';
+        document.getElementById('provType').value = (p.type === 'http' || p.mode === 'http') ? 'http' : 'cli';
         document.getElementById('frmProvider').elements['id'].disabled = true; // Disable ID for editing
         toggleProvType();
         document.getElementById('provModalTitle').textContent = 'edit ' + id;
         document.getElementById('provResult').textContent = '';
         openModal('modalProvider');
     } catch (e) {
-        toast('gagal memuat provider: ' + e.message);
+        toast('gagal memuat provider: ' + e.message, true);
     }
 }
 document.getElementById('frmProvider').onsubmit = async e => {
@@ -1302,7 +1369,7 @@ document.getElementById('frmProvider').onsubmit = async e => {
             method: isNew ? 'POST' : 'PUT', // Use POST for new, PUT for edit
             body: JSON.stringify(body)
         });
-        toast('disimpan');
+        toast('disimpan', false);
         closeModal('modalProvider');
         loadProviders();
     } catch (err) {
@@ -1318,26 +1385,26 @@ async function testProvider(id) {
     try {
         const r = await api('/admin/providers/' + encodeURIComponent(id) + '/test'); // Assuming /test endpoint
         document.getElementById('provResult').textContent = 'test OK: ' + JSON.stringify(r);
-        toast('provider ' + id + ' test berhasil');
+        toast('provider ' + id + ' test berhasil', false);
     } catch (e) {
         document.getElementById('provResult').textContent = 'test gagal: ' + e.message;
-        toast('test provider gagal');
+        toast('test provider gagal', true);
     }
 }
 async function syncModels(id) {
     try {
         await api('/admin/providers/' + encodeURIComponent(id) + '/sync', { method: 'POST' });
-        toast('models disinkronkan');
+        toast('models disinkronkan', false);
         loadProviders();
     } catch (e) {
-        toast('sync gagal: ' + e.message);
+        toast('sync gagal: ' + e.message, true);
     }
 }
 async function delProvider(id) {
     if (!confirm('hapus provider ' + id + '?')) return;
     try {
         await api('/admin/providers/' + encodeURIComponent(id), { method: 'DELETE' });
-        toast('dihapus');
+        toast('dihapus', false);
         loadProviders();
     } catch (e) {
         toast('gagal: ' + e.message);
@@ -1416,14 +1483,14 @@ document.getElementById('btnUpdateAll').onclick = async () => {
     if (!v) { showErr('updErr', 'masukkan versi target'); return; }
     document.getElementById('updErr').textContent = '';
     try {
-        toast('membaca artifact…');
+        toast('membaca artifact…', false);
         const artifacts = await collectArtifacts();
         if (!Object.keys(artifacts).length) { showErr('updErr', 'pilih minimal satu binary (linux dan/atau windows)'); return; }
         document.getElementById('btnUpdateAll').disabled = true;
         await api('/internal/cluster/update-all', { method: 'POST', body: JSON.stringify({ version: v, artifacts }) });
         document.getElementById('btnUpdateAll').style.display = 'none';
         document.getElementById('btnUpdateCancel').style.display = 'inline-block';
-        toast('update dimulai');
+        toast('update dimulai', false);
         loadUpdateNodes();
     } catch (e) {
         showErr('updErr', 'gagal memulai update: ' + e.message);
@@ -1433,16 +1500,16 @@ document.getElementById('btnUpdateAll').onclick = async () => {
 document.getElementById('btnUpdateCancel').onclick = async () => {
     try {
         await api('/internal/cluster/update-all/cancel', { method: 'POST' });
-        toast('permintaan batal dikirim');
+        toast('permintaan batal dikirim', false);
     } catch (e) {
-        toast('gagal membatalkan: ' + e.message);
+        toast('gagal membatalkan: ' + e.message, true);
     }
 };
 async function rollbackNode(id) {
     if (!confirm('rollback node ' + id + '?')) return;
     try {
         await api(`/internal/cluster/nodes/${encodeURIComponent(id)}/rollback-binary`, { method: 'POST' });
-        toast('rollback dimulai');
+        toast('rollback dimulai', false);
         loadUpdateNodes();
     } catch (e) {
         toast('gagal: ' + e.message);
