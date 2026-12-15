@@ -563,7 +563,7 @@ impl CliProvider for CliProviderImpl {
                             let _ = child.wait().await;
                             let msg = "CLI idle timeout after 180s (no output) — cek PATH/auth/TTY opencode di mesin ini".to_string();
                             tracing::warn!(provider = %self.id, "{}", msg);
-                            let _ = tx
+                                        let _ = tx
                                 .send(RunEvent::Error {
                                     message: msg,
                                     code: Some("timeout".to_string()),
@@ -3172,6 +3172,12 @@ impl CliProvider for BridgeCliProvider {
         let persistent_sessions_clone = self.persistent_sessions.clone();
         let keep_alive_ttl_for_cleanup = self.keep_alive_ttl;
         let bridge_turn_timeout_secs = bridge_turn_timeout();
+
+        let session_for_cont_reg = session.clone();
+        let mcp_session_id_for_cont_reg = mcp_session_id.clone();
+        let bridge_for_cont_reg = self.bridge.clone();
+        let continuation_capable_for_cont_reg = session_for_cont_reg.continuation_capability() != crate::provider::bridge::ContinuationCapability::Unsupported;
+        let request_agentgate_run_id_for_cont_reg = request.agentgate_run_id.clone();
         // FIX-ORPHAN-CLI: armed until the normal completion-cleanup task is
         // spawned below; if this future is aborted (client cancel), Drop
         // closes the CLI session instead of leaving the child running.
@@ -3267,6 +3273,19 @@ impl CliProvider for BridgeCliProvider {
                                                 request_tools.as_slice(),
                                             );
                                             collected_tool_calls.extend(calls.clone());
+                                            // Register continuation for stream path (PR-S4): stream parked runs previously had no waiter -> take_continuation always None -> replay.
+                                            // Root cause (stream continuation ~0/h vs parked ~25/h): the stream loop already took event_rx at provider.rs:3125 (take_event_receiver), so session.wait_for_continuation() (opencode.rs:1609) finds None and, at opencode.rs:1665-1706, KILLS the live persistent CLI on timeout -> continuation.producer.timeout -> channel closed -> resume replays. See reports/STREAM_CONTINUATION_ANALYSIS.md.
+                                            // ponytail: minimal safe fix - do NOT spawn the wait_for_continuation producer on the stream path. Register the waiter only (resume then falls back to replay without killing the live SSE CLI). Upgrade path: make the main loop the producer (send collected ContinuationOutput on RunEvent::Done) once the merged-stream ownership handoff is validated E2E against a running CLI.
+                                            if continuation_capable_for_cont_reg && bridge_for_cont_reg.is_some() && !calls.is_empty() {
+                                                if let (Some(bridge), Some(key)) = (bridge_for_cont_reg.clone(), mcp_session_id_for_cont_reg.clone()) {
+                                                    let continuation_key = request_agentgate_run_id_for_cont_reg.clone().or_else(|| Some(key.clone()));
+                                                    if let Some(cont_key) = continuation_key {
+                                                        let _tx_cont = bridge.register_continuation(cont_key.clone()).await;
+                                                        tracing::info!(event = "continuation.registered.from_stream", key = %cont_key, calls = calls.len());
+                                                    }
+                                                }
+                                            }
+
                                             if tx_stream.send(RunEvent::ToolCalls { calls }).await.is_err() {
                                                 should_continue = false;
                                                 break;

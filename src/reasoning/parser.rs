@@ -54,6 +54,20 @@ fn extract_function_call(line: &str) -> Option<(&str, &str)> {
     Some((name_part, args_part))
 }
 
+fn is_tool_ish_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("read")
+        || name.eq_ignore_ascii_case("write")
+        || name.eq_ignore_ascii_case("edit")
+        || name.eq_ignore_ascii_case("grep")
+        || name.eq_ignore_ascii_case("glob")
+        || name.eq_ignore_ascii_case("execcommand")
+        || name.eq_ignore_ascii_case("exec_command")
+        || name.eq_ignore_ascii_case("bash")
+        || name.starts_with("team_")
+        || name.starts_with("mcp__")
+        || name.starts_with("default_api.")
+}
+
 fn is_textual_tool_leak_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() { return false; }
@@ -62,18 +76,33 @@ fn is_textual_tool_leak_line(line: &str) -> bool {
         let name_ok = !name.is_empty()
             && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
         if name_ok {
-            let known_tool_ish = name.eq_ignore_ascii_case("read")
-                || name.eq_ignore_ascii_case("write")
-                || name.eq_ignore_ascii_case("edit")
-                || name.eq_ignore_ascii_case("grep")
-                || name.eq_ignore_ascii_case("glob")
-                || name.eq_ignore_ascii_case("execcommand")
-                || name.eq_ignore_ascii_case("exec_command")
-                || name.eq_ignore_ascii_case("bash")
-                || name.starts_with("team_")
-                || name.starts_with("mcp__")
-                || name.starts_with("default_api.");
+            // Defense in depth: MCP-namespaced emission (agentgate_Glob({...}),
+            // agentgate__Read({...})) must be scrubbed even when the args are
+            // malformed and recovery cannot parse them.
+            let lower = name.to_ascii_lowercase();
+            let deprefixed = lower
+                .strip_prefix("agentgate__")
+                .or_else(|| lower.strip_prefix("agentgate_"))
+                .unwrap_or(&lower);
+            let known_tool_ish = is_tool_ish_name(name) || is_tool_ish_name(deprefixed);
             if known_tool_ish {
+                return true;
+            }
+        }
+    }
+    // Loose fallback when args are malformed: a leading `Name(` for a
+    // tool-ish name (incl. agentgate_-namespaced) is still a leak.
+    if let Some(paren) = t.find('(') {
+        let name = t[..paren].trim();
+        let name_ok = !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'));
+        if name_ok {
+            let lower = name.to_ascii_lowercase();
+            let deprefixed = lower
+                .strip_prefix("agentgate__")
+                .or_else(|| lower.strip_prefix("agentgate_"))
+                .unwrap_or(&lower);
+            if is_tool_ish_name(name) || is_tool_ish_name(deprefixed) {
                 return true;
             }
         }
@@ -407,14 +436,14 @@ impl ReasoningParser {
         // For AionUI: ExecCommand maps to bash (PowerShell)
         const TITLE_CASE_BUILTINS: &[(&str, &str)] = &[
             ("shell", "Shell"),
-            ("read", "read"),
-            ("write", "write"),
-            ("glob", "glob"),
-            ("grep", "grep"),
-            ("edit", "edit"),
+            ("read", "Read"),
+            ("write", "Write"),
+            ("glob", "Glob"),
+            ("grep", "Grep"),
+            ("edit", "Edit"),
+            ("execute", "Execute"),
             ("list", "List"),
             ("patch", "Patch"),
-            ("execute", "execute"),
             ("create", "Create"),
             ("bash", "Bash"),
             ("ls", "Ls"),
@@ -445,23 +474,45 @@ impl ReasoningParser {
         let (tool_name_raw, args_json_str) = extract_function_call(line)?;
         let tool_name_lower = tool_name_raw.to_lowercase();
 
+        // Strip known MCP namespace prefixes (agentgate_ / agentgate__) before
+        // lookup so agentgate_Glob({...}) / agentgate__Read({...}) recover to
+        // canonical client-registered names (see bridge.rs strip_mcp_tool_prefix).
+        let stripped_raw = crate::bridge::BridgeServer::strip_mcp_tool_prefix(tool_name_raw);
+        let stripped_lower = stripped_raw.to_lowercase();
+
         let canonical_tool_name = self
             .tool_by_lower
             .as_ref()
-            .and_then(|map| map.get(&tool_name_lower))
+            .and_then(|map| {
+                // Try raw name first (existing behavior)
+                map.get(&tool_name_lower)
+                    // Then try de-prefixed name (agentgate_Glob -> Glob)
+                    .or_else(|| map.get(&stripped_lower))
+            })
             .cloned()
             .or_else(|| {
-                // Also check built-ins or common tool names
-                let is_builtin = matches!(
-                    tool_name_lower.as_str(),
-                    "read" | "write" | "edit" | "grep" | "glob" | "execute"
-                        | "exec_command" | "bash" | "list" | "patch" | "create"
-                        | "ls" | "cat" | "find" | "read_file" | "write_file"
-                        | "edit_file" | "list_dir" | "terminal"
-                ) || tool_name_raw.starts_with("team_")
-                    || tool_name_raw.starts_with("mcp__")
-                    || tool_name_raw.starts_with("default_api.");
-                if is_builtin { Some(tool_name_raw.to_string()) } else { None }
+                // Fallback: built-in or known-prefixed name
+                let is_known_prefix = |n: &str| {
+                    matches!(
+                        n,
+                        "read" | "write" | "edit" | "grep" | "glob" | "execute"
+                            | "exec_command" | "bash" | "list" | "patch" | "create"
+                            | "ls" | "cat" | "find" | "read_file" | "write_file"
+                            | "edit_file" | "list_dir" | "terminal"
+                    ) || n.starts_with("team_")
+                        || n.starts_with("mcp__")
+                        || n.starts_with("default_api.")
+                };
+                if !is_known_prefix(&tool_name_lower) && !is_known_prefix(&stripped_lower) {
+                    return None;
+                }
+                // Canonical casing: client-registered name if any; else preserve
+                // stripped-raw casing (agentgate_Glob -> Glob) rather than
+                // resolve_tool_name's TITLE_CASE_BUILTINS lowercase.
+                match self.tool_by_lower.as_ref() {
+                    Some(_) => Some(self.resolve_tool_name(tool_name_raw)),
+                    None => Some(stripped_raw),
+                }
             })?;
 
         // Ensure the arguments are valid JSON
@@ -497,6 +548,13 @@ impl ReasoningParser {
         // Try to recover function-call style tool calls (e.g., Read({"file_path":"x"}))
         if let Some(events) = self.try_recover_tool_call(trimmed_line) {
             return events;
+        }
+
+        // If recovery failed, but it looks like a leaked tool call, suppress it.
+        // ponytail: this suppresses malformed tool-like lines before text emission;
+        // only for single line leaks. Multi-line leaks are handled by scrub_tool_trace_text.
+        if is_textual_tool_leak_line(trimmed_line) {
+            return Vec::new();
         }
 
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed_line) {
@@ -1205,6 +1263,68 @@ mod tests {
         assert!(!combined.contains("[tool_call"), "leaked tool_call marker: {combined}");
         assert!(!combined.contains("[tool result"), "leaked tool result marker: {combined}");
         assert!(combined.contains("Now let me check the file."), "lost prose: {combined}");
+    }
+
+    #[test]
+    fn try_recover_tool_call_agentgate_prefix() {
+        let mut p = ReasoningParser::new();
+        // agentgate_Glob should resolve to canonical Glob tool
+        let out = p.parse_line(r#"agentgate_Glob({"pattern":"/x"})"#);
+        assert!(out.iter().any(|e| matches!(e, RunEvent::ToolCalls { .. })));
+        let tool_event = out.iter().find_map(|e| match e { RunEvent::ToolCalls { calls, .. } => calls.first(), _ => None });
+        assert!(tool_event.is_some());
+        assert_eq!(tool_event.unwrap().function.name, "Glob");
+
+        // agentgate__Read should resolve to canonical Read tool
+        let out2 = p.parse_line(r#"agentgate__Read({"/tmp/file":1})"#);
+        assert!(out2.iter().any(|e| matches!(e, RunEvent::ToolCalls { .. })));
+        let tool_event2 = out2.iter().find_map(|e| match e { RunEvent::ToolCalls { calls, .. } => calls.first(), _ => None });
+        assert!(tool_event2.is_some());
+        assert_eq!(tool_event2.unwrap().function.name, "Read");
+
+        // agentgate_foo (unknown) should NOT recover (stays as text)
+        let out3 = p.parse_line(r#"agentgate_foo({"x":1})"#);
+        // Should NOT produce ToolCalls, should be Text event
+        assert!(!out3.iter().any(|e| matches!(e, RunEvent::ToolCalls { .. })));
+
+        // unknown foo_bar({...}) should remain text
+        let out4 = p.parse_line(r#"foo_bar({"x":1})"#);
+        assert!(!out4.iter().any(|e| matches!(e, RunEvent::ToolCalls { .. })));
+    }
+
+    #[test]
+    fn try_recover_tool_call_agentgate_known_tool() {
+        let mut p = ReasoningParser::new();
+        // agentgate_Glob with Glob registered -> one ToolCalls, NO Text event
+        p.with_client_tools(vec!["Glob".to_string()]);
+        let out = p.parse_line(r#"agentgate_Glob({"pattern":"**/*.rs"})"#);
+        assert!(matches!(&out[0], RunEvent::ToolCalls { .. }), "expected ToolCalls, got {:?}", out);
+
+        // agentgate__Read with Read registered -> resolves to Read
+        p.with_client_tools(vec!["Read".to_string()]);
+        let out2 = p.parse_line(r#"agentgate__Read({"path":"x"})"#);
+        assert!(matches!(&out2[0], RunEvent::ToolCalls { .. }), "expected ToolCalls, got {:?}", out2);
+        let tc = &out2[0];
+        if let RunEvent::ToolCalls { calls } = tc {
+            assert_eq!(calls[0].function.name, "Read");
+        }
+    }
+
+    #[test]
+    fn agentgate_leak_text_is_suppressed() {
+        let mut p = ReasoningParser::new();
+        // With malformed JSON args, should NOT emit as Text (defense-in-depth)
+        let out = p.parse_line(r#"agentgate_Glob({invalid json"#);
+        // Should be empty (dropped) or not produce Text with tool name
+        for event in &out {
+            if let RunEvent::Text { text } = event {
+                assert!(!text.contains("agentgate_Glob"), "leak in text: {text}");
+            }
+        }
+
+        // Valid args should produce ToolCalls
+        let out2 = p.parse_line(r#"agentgate_Glob({"pattern":"/x"})"#);
+        assert!(out2.iter().any(|e| matches!(e, RunEvent::ToolCalls { .. })));
     }
 }
 
