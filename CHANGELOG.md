@@ -1,5 +1,23 @@
 # Changelog — AgentGate
 
+## 0.3.72 — 2026-12-15
+
+### Stop healthy-model rotation (ses_ resume can engage) + portal session UX
+- `reroute_model_for_quota_with_session` no longer rotates healthy free
+  models to a random other free model every turn (the former
+  `free_policy` branch). Reroute now happens only when the requested
+  model is quota-disabled; mid-stream single failover to
+  `opencode/9router/free-forever` is unchanged. Measured before the
+  fix: ~98% of consecutive same-session turns changed model, which
+  evicted the stored CLI session every time and forced full replay
+  (avg ~37KB prompt/turn on asterisk). Healthy models now stay pinned
+  across turns so `ses_` resume + delta prompts can engage.
+- Portal: expired/missing sessions on admin pages now show a clear
+  “Sesi berakhir atau belum login — silakan masuk kembali” notice and
+  return to the login page instead of dumping the raw backend 403;
+  dev-skip warns that Admin pages require a login session. Traffic
+  table timestamps now carry millisecond precision.
+
 ## 0.3.71 — 2026-12-15
 
 ### Providers populated in portal + resume-fallback content safety + traffic table

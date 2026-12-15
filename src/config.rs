@@ -420,7 +420,7 @@ impl Default for BridgeConfig {
             passthrough_mcp_denylist: Vec::new(),
             allow_client_mcp: false,
             emit_unregistered_tools: false,
-            reroute_free_models: true,
+            reroute_free_models: false,
         }
     }
 }
@@ -1124,7 +1124,7 @@ passthrough_mcp_denylist = []
 allow_client_mcp = true
 # Preemptively reroute opencode free-tier models (*-free, except 9router/free-forever)
 # to opencode/9router/free-forever to avoid provider.free-limit churn.
-reroute_free_models = true
+reroute_free_models = false
 
 [bridge.isolation]
 # mode = "selective" | "strict" | "off"
@@ -1453,7 +1453,7 @@ mod tests {
         assert!(generated.bridge.passthrough_host_mcp);
         assert!(generated.bridge.emit_unregistered_tools);
         assert!(generated.bridge.allow_client_mcp);
-        assert!(generated.bridge.reroute_free_models);
+        assert!(!generated.bridge.reroute_free_models); // 0.3.72: healthy free models stay pinned (ses_ resume)
 
         // Cluster skeleton ships standalone; quota cooldown default is 600s.
         assert_eq!(generated.cluster.mode, "standalone");

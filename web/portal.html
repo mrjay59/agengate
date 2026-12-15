@@ -291,18 +291,20 @@ tr:hover td {
 /* Toasts */
 .toast {
     position: fixed;
-    bottom: 20px; /* Further from bottom */
-    right: 20px; /* Further from right */
+    bottom: 20px;
+    right: 20px;
     background: var(--card-bg);
     border: 1px solid var(--card-border);
     color: var(--text);
-    padding: 12px 18px; /* Increased padding */
+    padding: 12px 18px;
     border-radius: var(--radius-md);
     box-shadow: 0 8px 24px var(--shadow-lg);
     display: none;
     z-index: 60;
-    animation: fadein .3s forwards; /* Smoother animation */
+    animation: fadein .3s forwards;
     backdrop-filter: blur(5px);
+}
+.toast.show { display: block; }
 }
 @keyframes fadein{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:none}}
 
@@ -567,7 +569,7 @@ canvas#traffic {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px">
                 <h2>one-click update</h2>
                 <div class="row" style="gap:8px">
-                    <input id="updVersion" type="text" placeholder="0.3.71" value="0.3.71">
+                    <input id="updVersion" type="text" placeholder="0.3.72" value="0.3.72">
                     <button class="primary" id="btnUpdateAll">update semua node</button>
                     <button class="danger" id="btnUpdateCancel" style="display:none">batal</button>
                 </div>
@@ -597,7 +599,6 @@ let sseNodes = new Map(); // Stores node data from SSE, augmented with display i
 let inflightTarget = {}; // For inflight visualization
 let ctx = null, canvas = null, width = 0, height = 0, packets = [], animId = null, animRunning = false;
 let trafficInitialized = false; // Flag to prevent multiple init
-let trafficRows = []; // newest-first capped 100 — traffic table
 // ponytail: literal palette for canvas (CSS var() invalid in canvas paint), cached from :root
 const PAL = { accent:'#38bdc8', accent2:'#0ea5b0', ok:'#2fd68f', warn:'#f59e0b', bad:'#fb7185', text:'#e8f1f8', dim:'#9fb3c8' };
 
@@ -606,8 +607,8 @@ function show(pageId) {
     function toast(message, isError = false) {
         const t = document.getElementById('toast');
         t.textContent = message;
-        t.className = 'toast ' + (isError ? 'error' : 'show');
-        setTimeout(() => { t.className = t.className.replace('show', ''); }, 3000);
+        t.className = 'toast show ' + (isError ? 'error' : '');
+        setTimeout(() => { t.className = 'toast'; }, 3000);
     }
     function showErr(message) { toast(message, true); }
     pages.forEach(p => p.classList.add('hidden'));
@@ -628,7 +629,22 @@ function escapeHtml(s) {
 }
 function fmtTs() {
     const d = new Date();
-    return d.toLocaleTimeString('id-ID', { hour12: false });
+    return d.toLocaleTimeString('id-ID', { hour12: false, fractionalSecondDigits: 3 });
+}
+// ── session expired handler ──
+function sessionExpired() {
+    const t = document.getElementById('toast');
+    const alreadyLogin = document.getElementById('page-login').classList.contains('hidden') === false;
+    if (alreadyLogin) {
+        t.className = 'toast';
+        clearTimeout(t._expT);
+    } else {
+        t.textContent = 'Sesi berakhir atau belum login — silakan masuk kembali';
+        t.className = 'toast show';
+        clearTimeout(t._expT);
+        t._expT = setTimeout(() => { t.className = 'toast'; }, 3000);
+    }
+    show('login');
 }
 // Ponytail: outbound traffic table logger (newest-first, cap 100).
 function addTrafficRow(ev) {
@@ -641,11 +657,14 @@ function addTrafficRow(ev) {
         : (ev.target || ev.node_id || '-');
     const model = ev.model || ev.model_id || ev.modelName || '-';
     const session = ev.session_id || ev.session || '-';
-    const detail = ev.status != null ? ev.status
-        : ev.error != null ? ev.error
-        : ev.reason != null ? ev.reason
-        : ev.inflight != null ? 'inflight=' + ev.inflight
-        : '-';
+    const detailParts = [];
+    if (ev.status != null) detailParts.push('status=' + ev.status);
+    const lat = ev.latency_ms != null ? ev.latency_ms : ev.latency;
+    if (lat != null) detailParts.push('latency=' + lat + 'ms');
+    if (ev.error) detailParts.push(ev.error);
+    if (ev.reason) detailParts.push(ev.reason);
+    if (ev.inflight != null) detailParts.push('inflight=' + ev.inflight);
+    const detail = detailParts.length ? detailParts.join(' · ') : '-';
     tr.innerHTML = '<td>' + escapeHtml(fmtTs()) + '</td>'
         + '<td><span class="badge" style="font-weight:700">' + escapeHtml(event) + '</span></td>'
         + '<td>' + escapeHtml(tujuan) + '</td>'
@@ -666,6 +685,11 @@ function api(path, opts = {}) {
         let b;
         try { b = await r.json(); } catch (e) { b = {}; }
         if (!r.ok) {
+            if (r.status === 401 || r.status === 403) {
+                if (path.startsWith('/admin/') || path === '/auth/me') {
+                    sessionExpired();
+                }
+            }
             throw Object.assign(new Error(b.error || r.statusText || r.status), { status: r.status, body: b });
         }
         return b;
@@ -752,7 +776,10 @@ async function init() {
 }
 document.getElementById('btnLogin').onclick = login;
 document.getElementById('loginKey').onkeydown = e => e.key === 'Enter' && login();
-document.getElementById('btnDevSkip').onclick = () => { show('nodes'); initNodes(); /* initTraffic removed */ };
+document.getElementById('btnDevSkip').onclick = () => {
+    if (!confirm('Halaman Admin (Providers/Keys) memerlukan sesi login. Lanjutkan ke mode publik terbatas?')) return;
+    show('nodes'); initNodes(); /* initTraffic removed */
+};
 document.getElementById('btnLogout').onclick = logout; // Add logout button handler
 
 document.getElementById('nav').onclick = e => {
@@ -1129,6 +1156,7 @@ async function loadKeys() {
         const r = await api('/admin/keys');
         renderKeys((r && r.keys) || []); // Unwrap .keys array
     } catch (e) {
+        if (e.status === 401 || e.status === 403) return; // sessionExpired di api() sudah handle → toastr sudah ditampilkan
         showErr('keysErr', 'gagal memuat kunci: ' + e.message);
     }
 }
@@ -1245,6 +1273,7 @@ async function loadProviders() {
             renderProviders(list);
         }
     } catch (e) {
+        if (e.status === 401 || e.status === 403) return; // sessionExpired di api() sudah handle
         loading.style.display = 'none';
         showErr('providersErr', 'gagal memuat provider: ' + e.message);
     }

@@ -883,45 +883,44 @@ impl ServiceRegistry {
         if is_9router_fallback {
             return requested_model.to_string();
         }
-        let is_free = req_lower.ends_with("-free") || req_lower == "free" || is_9router_fallback;
-        if !disabled && !is_free {
+        // ponytail: healthy models (incl. free) stay pinned so CLI ses_ resume works; only
+        // quota-disabled models reroute. Add reroute_free_models config flag only if
+        // load-spreading across healthy free models is explicitly requested again.
+        if !disabled {
             return requested_model.to_string();
         }
-        if disabled || is_free {
-            let reason = if disabled { "quota_disabled" } else { "free_policy" };
-            if let Some(m) = self
-                .pick_available_free_model_for(provider_id, session_id, reason, Some(requested_model))
-                .await
-            {
-                if Self::quota_model_key(provider_id, &m) != key {
-                    return m;
-                }
-            }
-            // Pool exhausted: try fallback, but if fallback is also disabled pick any healthy free model.
-            let fallback = crate::gateway::lb::fallback_selection(
-                crate::gateway::DEFAULT_FREE_POOL,
-                requested_model,
-                "pool_exhausted",
-            )
+        let reason = "quota_disabled";
+        if let Some(m) = self
+            .pick_available_free_model_for(provider_id, session_id, reason, Some(requested_model))
             .await
-            .model;
-            let fb_disabled = self.is_model_quota_disabled(provider_id, &fallback).await;
-            if !fb_disabled {
-                return fallback;
+        {
+            if Self::quota_model_key(provider_id, &m) != key {
+                return m;
             }
-            // Last resort: scan all free candidates ignoring already-disabled filter, pick first non-disabled.
-            let candidates = self.free_model_candidates(provider_id).await;
-            let now2 = Self::now_unix();
-            let st = self.quota_state.read().await;
-            for c in candidates {
-                if !st.is_disabled(&c.key(), now2) && Self::quota_model_key(provider_id, &c.model) != key {
-                    return c.model;
-                }
-            }
-            drop(st);
+        }
+        // Pool exhausted: try fallback, but if fallback is also disabled pick any healthy free model.
+        let fallback = crate::gateway::lb::fallback_selection(
+            crate::gateway::DEFAULT_FREE_POOL,
+            requested_model,
+            "pool_exhausted",
+        )
+        .await
+        .model;
+        let fb_disabled = self.is_model_quota_disabled(provider_id, &fallback).await;
+        if !fb_disabled {
             return fallback;
         }
-        requested_model.to_string()
+        // Last resort: scan all free candidates ignoring already-disabled filter, pick first non-disabled.
+        let candidates = self.free_model_candidates(provider_id).await;
+        let now2 = Self::now_unix();
+        let st = self.quota_state.read().await;
+        for c in candidates {
+            if !st.is_disabled(&c.key(), now2) && Self::quota_model_key(provider_id, &c.model) != key {
+                return c.model;
+            }
+        }
+        drop(st);
+        return fallback;
     }
 
     /// Refresh opencode free-model list (includes big-pickle) from provider scan.
@@ -4485,4 +4484,61 @@ mod http_router_tests {
 
 
 
+
+
+
+#[cfg(test)]
+mod reroute_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_reroute_disabled_model() {
+        let registry = ServiceRegistry::new();
+        let provider_id = "opencode";
+        let requested_model = "test-disabled-model";
+        
+        registry.mark_model_quota_disabled(provider_id, requested_model, "test_reason").await;
+
+        let rerouted_model = registry.reroute_model_for_quota_with_session(provider_id, requested_model, None).await;
+        
+        assert_ne!(rerouted_model, requested_model.to_string());
+        assert!(rerouted_model.contains("9router/free-forever") || rerouted_model.contains("9router/free_forever"));
+    }
+
+    #[tokio::test]
+    async fn test_healthy_free_model_not_rerouted() {
+        let registry = ServiceRegistry::new();
+        let provider_id = "opencode";
+        let requested_model = "healthy-free-model"; // Assume this is a healthy, free model
+
+        let disabled_key = ServiceRegistry::quota_model_key(provider_id, requested_model);
+        let disabled_status = {
+            let state = registry.quota_state.read().await;
+            state.disabled.contains_key(&disabled_key)
+        };
+        assert!(!disabled_status, "Precondition: healthy-free-model should not be disabled");
+
+        let rerouted_model = registry.reroute_model_for_quota_with_session(provider_id, requested_model, None).await;
+
+        assert_eq!(rerouted_model, requested_model.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_free_forever_not_rerouted() {
+        let registry = ServiceRegistry::new();
+        let provider_id = "opencode";
+        let requested_model = "9router/free-forever"; // The free-forever fallback model
+
+        let disabled_key = ServiceRegistry::quota_model_key(provider_id, requested_model);
+        let disabled_status = {
+            let state = registry.quota_state.read().await;
+            state.disabled.contains_key(&disabled_key)
+        };
+        assert!(!disabled_status, "Precondition: 9router/free-forever should not be disabled");
+
+        let rerouted_model = registry.reroute_model_for_quota_with_session(provider_id, requested_model, None).await;
+
+        assert_eq!(rerouted_model, requested_model.to_string());
+    }
+}
 
