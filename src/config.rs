@@ -1110,7 +1110,7 @@ max_runs_per_key = 2
 max_parked_runs = 2
 # FIX-QUOTA-STEP: lower from 50 to bound free-tier provider calls per tool loop.
 max_steps = 20
-call_ttl_secs = 120
+call_ttl_secs = 600
 park_ttl_secs = 120
 
 # Merge host opencode.json MCP servers into the injected bridge config.

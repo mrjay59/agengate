@@ -725,6 +725,8 @@ impl BridgeServer {
         timeout_secs: u64,
     ) -> Result<ToolResult> {
         let (mut tx, mut rx) = oneshot::channel();
+        let tool_for_log = tool_name.clone();
+        let hold_start = std::time::Instant::now();
         self.pending_calls.lock().await.insert(
             mcp_id.clone(),
             PendingCall { session_id, run_id: run_id.clone(), tool_name, tool_call_id: tool_call_id.clone(), tx },
@@ -748,7 +750,7 @@ impl BridgeServer {
                 if let Some(id) = &tool_call_id {
                     self.record_tool_call_ttl(id, timeout_secs).await;
                 }
-                info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id);
+                info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
                 return Err(anyhow::anyhow!("timeout menunggu hasil dari client"));
             }
 
@@ -757,7 +759,7 @@ impl BridgeServer {
                 result = &mut rx => {
                     match result {
                         Ok(res) => {
-                            info!(event = "bridge.tool_call.resolved", mcp_id = %mcp_id);
+                            info!(event = "bridge.tool_call.resolved", mcp_id = %mcp_id, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
                             return Ok(res);
                         }
                         Err(_) => {
@@ -774,7 +776,7 @@ impl BridgeServer {
                     if let Some(id) = &tool_call_id {
                         self.record_tool_call_ttl(id, timeout_secs).await;
                     }
-                    info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id);
+                    info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
                     return Err(anyhow::anyhow!("timeout menunggu hasil dari client"));
                 }
             }
@@ -1193,7 +1195,7 @@ impl BridgeServer {
         let hold_start = std::time::Instant::now();
         match tokio::time::timeout(std::time::Duration::from_secs(self.config.call_ttl_secs), rx).await {
             Ok(Ok(mut result)) => {
-                info!(event = "bridge.tool_call.resolved", mcp_id = %mcp_id, tool = %tool_name);
+                info!(event = "bridge.tool_call.resolved", mcp_id = %mcp_id, tool = %tool_name, waited_ms = hold_start.elapsed().as_millis() as u64);
                 crate::metrics::init_metrics().observe_tool_wait(hold_start.elapsed().as_millis() as u64);
                 // Enforce max_result_bytes on tool result (spec §14)
                 let result_str = result.content.to_string();
@@ -1217,7 +1219,7 @@ impl BridgeServer {
             Err(_) => {
                 self.pending_calls.lock().await.remove(&mcp_id);
                 crate::metrics::init_metrics().observe_tool_wait(hold_start.elapsed().as_millis() as u64);
-                info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id, tool = %tool_name);
+                info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id, tool = %tool_name, waited_ms = hold_start.elapsed().as_millis() as u64);
                 Err(anyhow::anyhow!("timeout menunggu hasil dari client"))
             }
         }

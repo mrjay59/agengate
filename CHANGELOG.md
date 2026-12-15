@@ -1,5 +1,20 @@
 # Changelog — AgentGate
 
+## 0.3.73 — 2026-12-15
+
+### Bridge tool-call holds: TTL aligned to 600s + wait observability
+- Template `call_ttl_secs` raised 120 → 600 to match the code default
+  (`default_600`). Long client tools (e.g. Grep over large trees)
+  previously expired at 120s despite the shim keepalive (the hold
+  ticker only logs; it never extended the deadline), causing
+  timeout/retry loops that looked like the teammate was stuck on a
+  tool. Shim idle (900s) already outlasts the new TTL.
+- Hold/resolve/timeout logs now carry `tool` and `waited_ms` on both
+  hold paths (shim `hold_tool_call` and `execute_tool`), so stuck or
+  slow tools are diagnosable from the journal alone. Node configs
+  should set `call_ttl_secs = 600` under `[bridge]` (deploy updated
+  live configs accordingly).
+
 ## 0.3.72 — 2026-12-15
 
 ### Stop healthy-model rotation (ses_ resume can engage) + portal session UX

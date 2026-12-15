@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use crate::bridge::BridgeClient;
 
 /// Default idle timeout for a client-spawned stdio shim. Must exceed the bridge
-/// `call_ttl_secs` (120s) and typical client thinking pauses between tool calls.
+/// `call_ttl_secs` (600s) and typical client thinking pauses between tool calls.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 /// Default hard lifetime for a client-spawned stdio shim. Still a leak backstop,
 /// but long enough to survive a full multi-turn agent session. The session-gone
@@ -128,7 +128,7 @@ pub async fn run_stdio_shim(config: ShimConfig) -> Result<()> {
     // FIX-SHIM-LEAK: opencode in `serve --service` mode never closes the MCP
     // subprocess stdin, so relying on EOF alone leaks one `agentgate mcp-shim`
     // process per session. Bound the lifetime with an idle timeout. The default
-    // must comfortably exceed bridge `call_ttl_secs` (120s) so a held tools/call
+    // must comfortably exceed bridge `call_ttl_secs` (600s) so a held tools/call
     // can still be resolved by the client. It must also cover a full agent turn
     // where the client pauses between tool calls (thinking/reasoning time);
     // 300s proved too short and killed live tool channels mid-session.
@@ -156,7 +156,7 @@ pub async fn run_stdio_shim(config: ShimConfig) -> Result<()> {
     );
 
     // Hard exit timer: the main loop can be blocked inside a held tools/call
-    // for `call_ttl_secs` (120s), so a cooperative watch flag is not enough.
+    // for `call_ttl_secs` (600s), so a cooperative watch flag is not enough.
     // This process-level timer guarantees the shim never outlives its turn.
     {
         let session_id = config.session_id.clone();
