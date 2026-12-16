@@ -1,5 +1,22 @@
 # Changelog — AgentGate
 
+## 0.3.77 — 2026-12-16
+
+### Portal: Add Provider from 9router catalog
+- New admin endpoint `GET /admin/9router-catalog` proxies the
+  9router `/v1/models` catalog server-side (key from
+  `NINEROUTER_API_KEY` env file, never returned to the browser),
+  grouped by model-id prefix with counts and model lists.
+- Portal Providers page gains an "Add from 9router" panel: groups
+  are listed with counts/samples, and adding one creates provider
+  `9router-<prefix>` (HTTP OpenAI-compatible,
+  `api_key_env=NINEROUTER_API_KEY`) via the existing providers API.
+- Docs: `reports/9ROUTER-ENDPOINTS.md` (verified catalog),
+  `reports/OPENCODE-API-INVESTIGATION.md` (opencode api server-mode
+  evaluation; hybrid recommendation).
+- Tests: 205 lib tests pass (1 new grouping test); local smoke
+  verified catalog fetch and add-provider round-trip.
+
 ## 0.3.76 — 2026-12-16
 
 ### Fix stream-mode tool-call hold orphan (client hang)

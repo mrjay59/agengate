@@ -521,8 +521,17 @@ canvas#traffic {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px">
                 <h2>providers</h2>
                 <button class="primary" id="btnAddProvider">tambah provider</button>
+                <button id="btn9router">Add from 9router</button>
             </div>
             <div id="providersErr" class="err"></div>
+            <div id="panel9router" class="card hidden">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                    <strong>Katalog 9router</strong>
+                    <button id="btn9routerRefresh" type="button">muat ulang</button>
+                </div>
+                <div id="ninerouterInfo" class="small"></div>
+                <div id="ninerouterGroups" class="col"></div>
+            </div>
             <div class="grid" id="providersList">
                 <div id="providersLoading" class="card" style="text-align:center; padding:30px; display:none;">Memuat penyedia...</div>
                 <div id="providersEmpty" class="card" style="text-align:center; padding:30px; display:none;">Tidak ada penyedia. Klik "tambah provider" untuk memulai.</div>
@@ -1278,6 +1287,68 @@ async function loadProviders() {
         showErr('providersErr', 'gagal memuat provider: ' + e.message);
     }
 }
+function sanitize9rId(prefix) {
+    const s = '9router-' + String(prefix).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    return s.length > 9 ? s : '9router';
+}
+async function add9routerProvider(baseUrl, g, btn) {
+    const id = sanitize9rId(g.prefix);
+    const body = {
+        id: id, name: id, mode: 'http', provider_kind: 'http_openai_compatible',
+        enabled: true, base_url: baseUrl, auth_type: 'bearer', api_key_env: 'NINEROUTER_API_KEY',
+        models: g.models || [], default_model: (g.models || [])[0] || undefined,
+    };
+    btn.disabled = true;
+    try {
+        await api('/admin/providers', { method: 'POST', body: JSON.stringify(body) });
+        toast('provider ' + id + ' ditambahkan dari 9router', false);
+        loadProviders();
+    } catch (e) {
+        toast('gagal menambah provider 9router: ' + e.message, true);
+        btn.disabled = false;
+    }
+}
+async function load9routerCatalog() {
+    const panel = document.getElementById('panel9router');
+    const info = document.getElementById('ninerouterInfo');
+    const wrap = document.getElementById('ninerouterGroups');
+    panel.classList.remove('hidden');
+    info.textContent = 'memuat katalog...';
+    wrap.innerHTML = '';
+    try {
+        const r = await api('/admin/9router-catalog');
+        const cat = r.data || r;
+        const groups = cat.groups || [];
+        info.textContent = 'total ' + cat.total + ' model dari ' + cat.base_url + ' — ' + groups.length + ' grup';
+        groups.forEach(g => {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0';
+            const left = document.createElement('div');
+            const strong = document.createElement('strong');
+            strong.textContent = g.prefix;
+            const cnt = document.createElement('span');
+            cnt.className = 'small';
+            cnt.textContent = ' (' + g.count + ' model)';
+            const sample = document.createElement('span');
+            sample.className = 'small';
+            sample.textContent = (g.models || []).slice(0, 3).join(', ') + ((g.models || []).length > 3 ? ', …' : '');
+            left.appendChild(strong);
+            left.appendChild(cnt);
+            left.appendChild(document.createElement('br'));
+            left.appendChild(sample);
+            const btn = document.createElement('button');
+            btn.textContent = 'tambah';
+            btn.onclick = () => add9routerProvider(cat.base_url, g, btn);
+            row.appendChild(left);
+            row.appendChild(btn);
+            wrap.appendChild(row);
+        });
+    } catch (e) {
+        info.textContent = 'gagal memuat katalog: ' + e.message;
+    }
+}
+document.getElementById('btn9router').onclick = () => load9routerCatalog();
+document.getElementById('btn9routerRefresh').onclick = () => load9routerCatalog();
 function renderProviders(list) {
     const el = document.getElementById('providersList');
     el.innerHTML = ''; // Clear previous cards, if any

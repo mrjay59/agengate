@@ -77,6 +77,7 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         // and return redacted payloads; see gateway::admin::authorize.
         .route("/admin/providers", get(admin_api::list_providers).post(admin_api::add_provider))
         .route("/admin/providers/*id", get(admin_api::get_provider).patch(admin_api::update_provider).delete(admin_api::delete_provider).post(admin_api::test_provider))
+        .route("/admin/9router-catalog", get(admin_api::ninerouter_catalog))
         .route("/admin/models", get(admin_api::list_models).post(admin_api::add_model))
         .route("/admin/models/sync", post(admin_api::sync_models))
         .route("/admin/models/*id", get(admin_api::get_model).patch(admin_api::update_model).delete(admin_api::delete_model))

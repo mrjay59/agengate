@@ -321,6 +321,101 @@ pub async fn list_providers(headers: HeaderMap, State(registry): State<Arc<Servi
     ok(Value::Array(merged))
 }
 
+/// FIX-9ROUTER-CATALOG: group upstream model ids by their first path
+/// segment (the "provider prefix" in 9router catalogs, e.g. `cf/...`,
+/// `nvidia/...`). Bare ids without '/' form single-model groups named
+/// by the id itself. Sorted by model count desc, then prefix asc.
+fn group_model_ids(ids: Vec<String>) -> Vec<Value> {
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in ids {
+        if id.trim().is_empty() {
+            continue;
+        }
+        let key = id.split('/').next().unwrap_or(&id).to_string();
+        groups.entry(key).or_default().push(id);
+    }
+    let mut out: Vec<Value> = groups
+        .into_iter()
+        .map(|(prefix, models)| {
+            serde_json::json!({ "prefix": prefix, "count": models.len(), "models": models })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let ca = a.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cb = b.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+        cb.cmp(&ca).then_with(|| {
+            let pa = a.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+            let pb = b.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+            pa.cmp(pb)
+        })
+    });
+    out
+}
+
+/// Proxy the 9router model catalog for the portal "Add from 9router"
+/// picker. The upstream key is read server-side from the environment
+/// (`NINEROUTER_API_KEY`, provided by the node env file) and is never
+/// returned to the client. Base URL defaults to the local 9router
+/// container on master (`http://127.0.0.1:20128/v1`), overridable via
+/// `NINEROUTER_BASE_URL` (e.g. the hosted aggregator).
+pub async fn ninerouter_catalog(headers: HeaderMap) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return response;
+    }
+    let base = std::env::var("NINEROUTER_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:20128/v1".to_string());
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let key = std::env::var("NINEROUTER_API_KEY").unwrap_or_default();
+    let mut req = reqwest::Client::new()
+        .get(&url)
+        .timeout(Duration::from_secs(15));
+    if !key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", key.trim()));
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return gateway_error(GatewayError::invalid(
+                "9router_catalog",
+                format!("fetch failed for {base}: {e}"),
+            ))
+        }
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return gateway_error(GatewayError::invalid(
+            "9router_catalog",
+            format!("upstream returned {status}; set NINEROUTER_API_KEY / NINEROUTER_BASE_URL on this node"),
+        ));
+    }
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return gateway_error(GatewayError::invalid(
+                "9router_catalog",
+                format!("upstream invalid JSON: {e}"),
+            ))
+        }
+    };
+    let items = body.get("data").cloned().unwrap_or(body);
+    let ids: Vec<String> = items
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = ids.len();
+    ok(serde_json::json!({
+        "base_url": base,
+        "total": total,
+        "groups": group_model_ids(ids),
+    }))
+}
+
 pub async fn get_provider(headers: HeaderMap, Path(id): Path<String>) -> Response {
     if let Err(response) = authorize(&headers) { return response; }
     match state().get_provider(&id).await {
@@ -856,6 +951,32 @@ mod tests {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secrex"));
         assert!(!constant_time_eq(b"secret", b"short"));
+    }
+
+    #[test]
+    fn group_model_ids_groups_by_prefix_and_sorts() {
+        let ids = vec![
+            "cf/w-ai".to_string(),
+            "nvidia/nemotron".to_string(),
+            "cf/whisper".to_string(),
+            "free-forever".to_string(),
+            "nvidia/llama".to_string(),
+            "kilo-code".to_string(),
+            "cf/flux".to_string(),
+            "".to_string(),
+        ];
+        let groups = group_model_ids(ids);
+        assert_eq!(groups.len(), 4);
+        // largest first (cf: 3), then count desc / prefix asc
+        assert_eq!(groups[0]["prefix"], "cf");
+        assert_eq!(groups[0]["count"], 3);
+        assert_eq!(groups[1]["prefix"], "nvidia");
+        assert_eq!(groups[1]["count"], 2);
+        // bare ids form single-model groups named by the id itself
+        assert_eq!(groups[2]["prefix"], "free-forever");
+        assert_eq!(groups[2]["count"], 1);
+        assert_eq!(groups[3]["prefix"], "kilo-code");
+        assert_eq!(groups[3]["models"][0], "kilo-code");
     }
 
     #[test]
