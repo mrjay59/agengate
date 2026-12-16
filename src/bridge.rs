@@ -290,6 +290,28 @@ impl BridgeServer {
         ttl_map.retain(|_, deadline| now <= *deadline);
     }
 
+    /// FIX-HOLD-ORPHAN: drop pending tool calls whose issuing session no
+    /// longer exists. Such entries can never complete into a live caller
+    /// (session teardown dropped the MCP handler), so removing the entry
+    /// drops the sender and closes the waiter channel; the independent
+    /// hold task then logs channel_closed instead of hanging silently.
+    /// Returns the number of entries removed.
+    async fn sweep_orphaned_pending_calls(
+        pending_calls: &Arc<Mutex<HashMap<String, PendingCall>>>,
+        live_session_ids: &std::collections::HashSet<String>,
+    ) -> usize {
+        let mut map = pending_calls.lock().await;
+        let before = map.len();
+        map.retain(|mcp_id, p| {
+            let live = live_session_ids.contains(&p.session_id);
+            if !live {
+                warn!(event = "bridge.tool_call.orphaned", mcp_id = %mcp_id, tool = %p.tool_name, session_id = %p.session_id, "pending tool call orphaned (session gone); dropping entry");
+            }
+            live
+        });
+        before - map.len()
+    }
+
     pub fn new(config: BridgeConfig) -> Self {
         let batcher = Arc::new(Mutex::new(None));
         let (tool_events, _) = tokio::sync::broadcast::channel(128);
@@ -724,62 +746,85 @@ impl BridgeServer {
         tool_name: String,
         timeout_secs: u64,
     ) -> Result<ToolResult> {
-        let (mut tx, mut rx) = oneshot::channel();
+        // FIX-HOLD-ORPHAN: the wait runs as an independent task decoupled
+        // from the caller (MCP handler) lifetime. Previously the hold loop
+        // lived inside the handler future, so a client/session disconnect
+        // cancelled it silently: no resolved/timeout log and an orphaned
+        // pending_calls entry. Now caller cancellation only drops the
+        // result receiver; the waiter still resolves, times out (with log),
+        // or observes channel close, and the entry is always cleaned up.
+        let (result_tx, mut result_rx) = oneshot::channel::<Result<ToolResult>>();
+        let (pending_tx, mut pending_rx) = oneshot::channel::<ToolResult>();
         let tool_for_log = tool_name.clone();
         let hold_start = std::time::Instant::now();
         self.pending_calls.lock().await.insert(
             mcp_id.clone(),
-            PendingCall { session_id, run_id: run_id.clone(), tool_name, tool_call_id: tool_call_id.clone(), tx },
+            PendingCall { session_id, run_id: run_id.clone(), tool_name, tool_call_id: tool_call_id.clone(), tx: pending_tx },
         );
-        
+
         info!(event = "bridge.tool_call.hold", mcp_id = %mcp_id, timeout = timeout_secs);
-        
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
 
         // P0-AUDIT seq2: Wire hold↔Run live mapping — associate mcp_id with run_id/tool_call_id.
-        if let (Some(_run_id), Some(tool_call_id)) = (&run_id, &tool_call_id) {
-            self.associate_tool_call_ids(&mcp_id, tool_call_id).await;
+        if let (Some(_run_id), Some(tool_call_ref)) = (&run_id, &tool_call_id) {
+            self.associate_tool_call_ids(&mcp_id, tool_call_ref).await;
         }
 
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
-
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                self.pending_calls.lock().await.remove(&mcp_id);
-                if let Some(id) = &tool_call_id {
-                    self.record_tool_call_ttl(id, timeout_secs).await;
-                }
-                info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
-                return Err(anyhow::anyhow!("timeout menunggu hasil dari client"));
-            }
-
-            tokio::select! {
-                biased;
-                result = &mut rx => {
-                    match result {
-                        Ok(res) => {
-                            info!(event = "bridge.tool_call.resolved", mcp_id = %mcp_id, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
-                            return Ok(res);
-                        }
-                        Err(_) => {
-                            self.pending_calls.lock().await.remove(&mcp_id);
-                            return Err(anyhow::anyhow!("channel closed"));
-                        }
-                    }
-                }
-                _ = ticker.tick() => {
-                    debug!(event = "bridge.tool_call.hold_keepalive", mcp_id = %mcp_id);
-                }
-                _ = tokio::time::sleep(remaining) => {
-                    self.pending_calls.lock().await.remove(&mcp_id);
+        let pending_calls = self.pending_calls.clone();
+        let tool_call_ttls = self.tool_call_ttls.clone();
+        let mcp_id_task = mcp_id.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    pending_calls.lock().await.remove(&mcp_id_task);
                     if let Some(id) = &tool_call_id {
-                        self.record_tool_call_ttl(id, timeout_secs).await;
+                        let mut ttl_map = tool_call_ttls.lock().await;
+                        ttl_map.insert(id.to_string(), Instant::now() + std::time::Duration::from_secs(timeout_secs));
                     }
-                    info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
-                    return Err(anyhow::anyhow!("timeout menunggu hasil dari client"));
+                    info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id_task, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
+                    let _ = result_tx.send(Err(anyhow::anyhow!("timeout menunggu hasil dari client")));
+                    return;
+                }
+
+                tokio::select! {
+                    biased;
+                    result = &mut pending_rx => {
+                        match result {
+                            Ok(res) => {
+                                info!(event = "bridge.tool_call.resolved", mcp_id = %mcp_id_task, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
+                                let _ = result_tx.send(Ok(res));
+                                return;
+                            }
+                            Err(_) => {
+                                pending_calls.lock().await.remove(&mcp_id_task);
+                                warn!(event = "bridge.tool_call.channel_closed", mcp_id = %mcp_id_task, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64, "pending tool-call channel closed before result");
+                                let _ = result_tx.send(Err(anyhow::anyhow!("channel closed")));
+                                return;
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        debug!(event = "bridge.tool_call.hold_keepalive", mcp_id = %mcp_id_task);
+                    }
+                    _ = tokio::time::sleep(remaining) => {
+                        pending_calls.lock().await.remove(&mcp_id_task);
+                        if let Some(id) = &tool_call_id {
+                            let mut ttl_map = tool_call_ttls.lock().await;
+                            ttl_map.insert(id.to_string(), Instant::now() + std::time::Duration::from_secs(timeout_secs));
+                        }
+                        info!(event = "bridge.tool_call.timeout", mcp_id = %mcp_id_task, tool = %tool_for_log, waited_ms = hold_start.elapsed().as_millis() as u64);
+                        let _ = result_tx.send(Err(anyhow::anyhow!("timeout menunggu hasil dari client")));
+                        return;
+                    }
                 }
             }
+        });
+
+        match result_rx.await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("hold task dropped")),
         }
     }
 
@@ -924,7 +969,10 @@ impl BridgeServer {
 
     pub async fn resolve_tool_call(&self, mcp_id: &str, result: ToolResult) -> Option<Option<String>> {
         if let Some(pending) = self.pending_calls.lock().await.remove(mcp_id) {
-            let _ = pending.tx.send(result);
+            let tool_name = pending.tool_name.clone();
+            if pending.tx.send(result).is_err() {
+                warn!(event = "bridge.tool_call.resolve_dead_receiver", mcp_id = %mcp_id, tool = %tool_name, "tool result resolved but hold waiter is gone (caller disconnected)");
+            }
             Some(pending.run_id)
         } else {
             None
@@ -950,7 +998,10 @@ impl BridgeServer {
         // Direct key match (mcp_id or re-keyed id)
         if let Some(pending_call) = pending.remove(id) {
             let run_id = pending_call.run_id.clone();
-            let _ = pending_call.tx.send(result);
+            let tool_name = pending_call.tool_name.clone();
+            if pending_call.tx.send(result).is_err() {
+                warn!(event = "bridge.tool_call.resolve_dead_receiver", id = %id, tool = %tool_name, "tool result resolved but hold waiter is gone (caller disconnected)");
+            }
             return run_id;
         }
         // Match by associated OpenAI tool_call_id field
@@ -960,7 +1011,10 @@ impl BridgeServer {
         if let Some(k) = key {
             if let Some(pending_call) = pending.remove(&k) {
                 let run_id = pending_call.run_id.clone();
-                let _ = pending_call.tx.send(result);
+                let tool_name = pending_call.tool_name.clone();
+                if pending_call.tx.send(result).is_err() {
+                    warn!(event = "bridge.tool_call.resolve_dead_receiver", id = %id, tool = %tool_name, "tool result resolved but hold waiter is gone (caller disconnected)");
+                }
                 return run_id;
             }
         }
@@ -1420,6 +1474,7 @@ impl BridgeServer {
         // Clone for the spawned sweeper so `self` isn't captured by the task.
         let tool_call_ttls = self.tool_call_ttls.clone();
         let tool_call_queue = self.tool_call_queue.clone();
+        let pending_calls = self.pending_calls.clone();
 
         tokio::spawn(async move {
             let sweep = park_ttl.min(call_ttl).min(session_ttl).min(Duration::from_secs(300)).max(Duration::from_secs(30));
@@ -1519,6 +1574,16 @@ impl BridgeServer {
                     sessions_guard.len()
                 };
 
+                // FIX-HOLD-ORPHAN: sweep pending tool calls whose issuing
+                // session is gone (entries that can never complete into a
+                // live caller), so they cannot accumulate silently.
+                let pending_len = {
+                    let live_ids: std::collections::HashSet<String> =
+                        sessions.read().await.keys().cloned().collect();
+                    BridgeServer::sweep_orphaned_pending_calls(&pending_calls, &live_ids).await;
+                    pending_calls.lock().await.len()
+                };
+
                 // P0-AUDIT: drop empty serial-mode queues and expired tool_call_ttls
                 // so they do not accumulate unboundedly on long-lived servers.
                 {
@@ -1547,8 +1612,8 @@ impl BridgeServer {
                     for k in &removed_keys { ps.remove(k); }
                 }
 
-                if parked_len > 0 || runs_len > 0 || sessions_len > 0 || cont_len > 0 {
-                    debug!("Cleanup: {} parked, {} active runs, {} sessions, {} continuations", parked_len, runs_len, sessions_len, cont_len);
+                if parked_len > 0 || runs_len > 0 || sessions_len > 0 || cont_len > 0 || pending_len > 0 {
+                    debug!("Cleanup: {} parked, {} active runs, {} sessions, {} continuations, {} pending tool calls", parked_len, runs_len, sessions_len, cont_len, pending_len);
                 }
             }
         });
@@ -2728,9 +2793,64 @@ mod tests {
         bridge.orphan_pids.lock().await.push(current_pid);
         
         bridge.sweep_orphan_pids_on_startup().await;
-        
+
         let remaining = bridge.orphan_pids.lock().await.len();
         assert_eq!(remaining, 0, "Orphan list should be cleared after sweep");
+    }
+
+    fn test_tool_result() -> ToolResult {
+        ToolResult {
+            tool_call_id: "tc-test".to_string(),
+            name: "Grep".to_string(),
+            content: serde_json::json!({ "ok": true }),
+            is_error: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_timeout_without_caller_cleans_pending_entry() {
+        // Regression (hold-orphan): caller disconnects (future dropped)
+        // while held; the independent waiter must still time out and
+        // clean the pending_calls entry instead of orphaning it forever.
+        let bridge = Arc::new(BridgeServer::new(BridgeConfig::default()));
+        let b = bridge.clone();
+        let caller = tokio::spawn(async move {
+            b.hold_tool_call("m-orphan".to_string(), "sess-orphan".to_string(), None, Some("tc-orphan".to_string()), "Grep".to_string(), 1).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(bridge.pending_calls.lock().await.len(), 1, "entry registered");
+        caller.abort(); // simulate client/session disconnect cancelling the MCP handler
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        assert_eq!(bridge.pending_calls.lock().await.len(), 0, "waiter timed out and cleaned the entry");
+    }
+
+    #[tokio::test]
+    async fn hold_resolves_after_caller_cancellation() {
+        let bridge = Arc::new(BridgeServer::new(BridgeConfig::default()));
+        let b = bridge.clone();
+        let caller = tokio::spawn(async move {
+            b.hold_tool_call("m-resolve".to_string(), "sess-resolve".to_string(), None, Some("tc-resolve".to_string()), "Grep".to_string(), 30).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        caller.abort();
+        let run = bridge.resolve_tool_call("m-resolve", test_tool_result()).await;
+        assert!(run.is_some(), "pending entry still resolvable after caller cancellation");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(bridge.pending_calls.lock().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_drops_only_dead_session_entries() {
+        let pending: Arc<Mutex<HashMap<String, PendingCall>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (tx_dead, mut rx_dead) = oneshot::channel::<ToolResult>();
+        let (tx_live, _rx_live) = oneshot::channel::<ToolResult>();
+        pending.lock().await.insert("m-dead".to_string(), PendingCall { session_id: "sess-dead".to_string(), run_id: None, tool_name: "Grep".to_string(), tool_call_id: None, tx: tx_dead });
+        pending.lock().await.insert("m-live".to_string(), PendingCall { session_id: "sess-live".to_string(), run_id: None, tool_name: "Read".to_string(), tool_call_id: None, tx: tx_live });
+        let live: std::collections::HashSet<String> = ["sess-live".to_string()].into_iter().collect();
+        let removed = BridgeServer::sweep_orphaned_pending_calls(&pending, &live).await;
+        assert_eq!(removed, 1);
+        assert!(pending.lock().await.contains_key("m-live"));
+        assert!(matches!(rx_dead.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
     }
 }
 

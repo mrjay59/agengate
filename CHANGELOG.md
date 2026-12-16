@@ -1,5 +1,23 @@
 # Changelog — AgentGate
 
+## 0.3.76 — 2026-12-16
+
+### Fix stream-mode tool-call hold orphan (client hang)
+- Tool-call holds now run as independent waiter tasks decoupled from
+  the MCP handler lifetime: a client/session disconnect no longer
+  cancels a hold silently — it resolves, times out (logged), or
+  closes with a logged `channel_closed` outcome, and its
+  `pending_calls` entry is always cleaned up.
+- The cleanup loop sweeps orphaned `pending_calls` whose issuing
+  session is gone (logged `bridge.tool_call.orphaned`) and reports
+  the pending count.
+- `/_bridge/resolve` answers `session_gone` (logged) instead of the
+  misleading `tool_already_resolved` when the issuing session was
+  torn down; dead-receiver resolutions are logged.
+- Root cause: `reports/STREAM-HOLD-ORPHAN-ROOTCAUSE.md` (the
+  2026-12-16 Grep hang incident).
+- Tests: 204 lib tests pass (3 new hold/sweep regressions).
+
 ## 0.3.75 — 2026-12-15
 
 ### Effective-model pinning + fail-fast terminal errors + producer guard

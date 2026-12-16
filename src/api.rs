@@ -2139,13 +2139,32 @@ async fn bridge_resolve(
 
     // A held call is bound to the session that issued it; only that session's
     // bearer token may resolve it.
-    let session = match registry.bridge.pending_session_id(&call_id).await {
-        Some(session_id) => registry.bridge.get_session(&session_id).await,
+    let pending_session_id = registry.bridge.pending_session_id(&call_id).await;
+    let session = match pending_session_id.as_deref() {
+        Some(session_id) => registry.bridge.get_session(session_id).await,
         None => None,
     };
     let session = match session {
         Some(session) => session,
         None => {
+            if pending_session_id.is_some() {
+                // FIX-HOLD-ORPHAN: issuing session is gone (e.g. client
+                // disconnected mid-hold and the session was torn down).
+                // Drop the orphaned pending entry and answer honestly
+                // instead of a misleading already-resolved.
+                let _ = registry.bridge.resolve_tool_call(&call_id, crate::bridge::ToolResult {
+                    tool_call_id: call_id.clone(),
+                    name: String::new(),
+                    content: serde_json::json!({}),
+                    is_error: true,
+                }).await;
+                tracing::warn!(event = "bridge.resolve.session_gone", call_id = %call_id, "tool result arrived after issuing session was removed");
+                return (StatusCode::NOT_FOUND, Json(serde_json::json!({
+                    "resolved": false,
+                    "error": { "code": "session_gone" }
+                }))).into_response();
+            }
+            tracing::warn!(event = "bridge.resolve.already_resolved", call_id = %call_id, "tool result for unknown or already-resolved call");
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({
                 "resolved": false,
                 "error": { "code": "tool_already_resolved" }
