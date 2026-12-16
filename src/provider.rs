@@ -1874,7 +1874,7 @@ pub struct BridgeCliProvider {
     /// to `keep_alive`: the `opencode run` child is one-shot and exits after
     /// each turn, so process reuse rarely applies, while `--session` resume
     /// only needs the id. Bounded by cap + TTL in `remember_opencode_session`.
-    persistent_opencode_sessions: Arc<RwLock<HashMap<String, (String, String, std::time::Instant)>>>,
+    persistent_opencode_sessions: Arc<RwLock<HashMap<(String, String), (String, std::time::Instant)>>>,
     /// Limits for prompt rendering
     max_prompt_chars: usize,
     max_result_bytes: usize,
@@ -2085,53 +2085,68 @@ impl BridgeCliProvider {
     }
 
     /// Look up a previously captured OpenCode CLI conversation session id
-    /// (e.g. `ses_...`) for an agentgate session key, but only when it was
-    /// captured under the same model that is about to run. A session captured
-    /// under a different model must never be resumed (context/model mismatch
-    /// after reroute); such entries, and TTL-expired ones, are evicted here.
+    /// (e.g. `ses_...`) for an agentgate session keyed under the same model.
+    /// Entries are keyed per `(agentgate_session_id, model)`: alternating
+    /// models no longer destroy each other's entry (the old evict-on-mismatch
+    /// behavior made resume structurally impossible). Only TTL expiry evicts
+    /// here; capacity eviction happens per-model in `remember_opencode_session`.
     async fn stored_opencode_session_for_model(&self, agentgate_session_id: &str, model: &str) -> Option<String> {
         const CLI_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+        let key = (agentgate_session_id.to_string(), model.trim().to_string());
         let mut sessions = self.persistent_opencode_sessions.write().await;
-        let evict = match sessions.get(agentgate_session_id) {
-            Some((_, stored_model, stored_at)) => {
-                stored_at.elapsed() >= CLI_SESSION_TTL
-                    || !stored_model.eq_ignore_ascii_case(model.trim())
+        match sessions.get(&key) {
+            Some((sid, stored_at)) if stored_at.elapsed() < CLI_SESSION_TTL => {
+                tracing::debug!(event = "cli_session.lookup", session_id = %agentgate_session_id, model = %model, reason = "hit", "stored CLI session hit");
+                Some(sid.clone())
             }
-            None => return None,
-        };
-        if evict {
-            sessions.remove(agentgate_session_id);
-            return None;
+            Some((_, _)) => {
+                sessions.remove(&key);
+                tracing::debug!(event = "cli_session.lookup", session_id = %agentgate_session_id, model = %model, reason = "expired", "stored CLI session expired (TTL)");
+                None
+            }
+            None => {
+                tracing::debug!(event = "cli_session.lookup", session_id = %agentgate_session_id, model = %model, reason = "no_entry", "no stored CLI session for session+model");
+                None
+            }
         }
-        sessions.get(agentgate_session_id).map(|(sid, _, _)| sid.clone())
     }
 
     /// Remember (or clear) the captured OpenCode CLI conversation session id
-    /// for an agentgate session key after a turn completes. The map is
-    /// bounded: expired entries are swept on insert and the oldest entry is
-    /// evicted at capacity, so long-lived nodes cannot leak memory here.
+    /// for an agentgate session key after a turn completes. Entries are keyed
+    /// per `(agentgate_session_id, model)` so alternating models keep both
+    /// entries instead of evicting each other. Expired entries are swept on
+    /// insert and the oldest entry per model is evicted at capacity, so
+    /// long-lived nodes cannot leak memory here.
     async fn remember_opencode_session(&self, agentgate_session_id: &str, opencode_session_id: Option<String>, model: &str) {
         const MAX_STORED_CLI_SESSIONS: usize = 512;
         const CLI_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+        let model_key = model.trim().to_string();
         let mut sessions = self.persistent_opencode_sessions.write().await;
         match opencode_session_id {
             Some(sid) if !sid.trim().is_empty() => {
-                sessions.retain(|_, (_, _, stored_at)| stored_at.elapsed() < CLI_SESSION_TTL);
-                while sessions.len() >= MAX_STORED_CLI_SESSIONS {
+                // sweep expired entries across all models
+                sessions.retain(|_, (_, stored_at)| stored_at.elapsed() < CLI_SESSION_TTL);
+                // enforce capacity: evict oldest entry of THIS model only
+                let model_count = sessions.iter().filter(|(k, _)| k.1 == model_key).count();
+                if model_count >= MAX_STORED_CLI_SESSIONS {
                     let oldest = sessions
                         .iter()
-                        .min_by_key(|(_, (_, _, stored_at))| *stored_at)
+                        .filter(|(k, _)| k.1 == model_key)
+                        .min_by_key(|(_, (_, stored_at))| *stored_at)
                         .map(|(k, _)| k.clone());
-                    let Some(key) = oldest else { break };
-                    sessions.remove(&key);
+                    if let Some(key) = oldest {
+                        sessions.remove(&key);
+                        tracing::debug!(event = "cli_session.capacity_evict", session_id = %agentgate_session_id, model = %model_key, "capacity evict (per-model)");
+                    }
                 }
-                sessions.insert(
-                    agentgate_session_id.to_string(),
-                    (sid, model.trim().to_string(), std::time::Instant::now()),
-                );
+                let key = (agentgate_session_id.to_string(), model_key.clone());
+                sessions.insert(key, (sid, std::time::Instant::now()));
+                tracing::debug!(event = "cli_session.stored", session_id = %agentgate_session_id, model = %model_key, "stored CLI session");
             }
             _ => {
-                sessions.remove(agentgate_session_id);
+                let key = (agentgate_session_id.to_string(), model_key.clone());
+                sessions.remove(&key);
+                tracing::debug!(event = "cli_session.cleared", session_id = %agentgate_session_id, model = %model_key, "cleared stored CLI session");
             }
         }
     }
@@ -2491,10 +2506,11 @@ impl CliProvider for BridgeCliProvider {
 
             // FIX-SESSION: resume the captured OpenCode CLI conversation session
             // (e.g. `ses_...`) when one was remembered for this agentgate session
-            // under the SAME model. `agentgate_force_fresh_cli_session` (set on
-            // quota reroute) only invalidates a stored session captured under a
-            // different model; a reroute that lands on the same target model as
-            // the previous turn (steady-state free-forever failover) keeps resume.
+            // under the SAME model. Entries are keyed per (session_id, model):
+            // rerouting to the same target model keeps resume; rerouting to a
+            // different model simply misses that entry — the old model's entry
+            // is preserved (never evicted on mismatch), so switching models back
+            // later still resumes.
             let force_fresh_cli = request.agentgate_force_fresh_cli_session;
             let resume_cli_sid = self.stored_opencode_session_for_model(&session_id, model).await;
             if force_fresh_cli {
@@ -2588,7 +2604,7 @@ impl CliProvider for BridgeCliProvider {
             render_messages,
             Some(self.max_prompt_chars),
             Some(self.max_result_bytes),
-            Some(self.max_history_messages),
+            if resumed_cli { Some(self.max_history_messages) } else { None }, // ponytail: fresh spawn replay full history for context; token cost increase on fresh spawns, but fresh spawns will be rare after 0.3.79/0.3.80 deploy
         );
         if resumed_cli && user_message.trim().is_empty() {
             user_message = render_conversation(
@@ -2915,10 +2931,11 @@ impl CliProvider for BridgeCliProvider {
 
             // FIX-SESSION: resume the captured OpenCode CLI conversation session
             // (e.g. `ses_...`) when one was remembered for this agentgate session
-            // under the SAME model. `agentgate_force_fresh_cli_session` (set on
-            // quota reroute) only invalidates a stored session captured under a
-            // different model; a reroute that lands on the same target model as
-            // the previous turn (steady-state free-forever failover) keeps resume.
+            // under the SAME model. Entries are keyed per (session_id, model):
+            // rerouting to the same target model keeps resume; rerouting to a
+            // different model simply misses that entry — the old model's entry
+            // is preserved (never evicted on mismatch), so switching models back
+            // later still resumes.
             let force_fresh_cli = request.agentgate_force_fresh_cli_session;
             let resume_cli_sid = self.stored_opencode_session_for_model(&session_id, model).await;
             if force_fresh_cli {
@@ -3012,7 +3029,7 @@ impl CliProvider for BridgeCliProvider {
             render_messages,
             Some(self.max_prompt_chars),
             Some(self.max_result_bytes),
-            Some(self.max_history_messages),
+            if resumed_cli { Some(self.max_history_messages) } else { None }, // ponytail: fresh spawn replay full history for context; token cost increase on fresh spawns, but fresh spawns will be rare after 0.3.79/0.3.80 deploy
         );
         if resumed_cli && user_message.trim().is_empty() {
             user_message = render_conversation(
@@ -3379,7 +3396,8 @@ impl CliProvider for BridgeCliProvider {
         // next turn. Not gated on keep_alive (one-shot CLI children exit
         // every turn; resume only needs the id) and not gated on stream
         // success: a quota-error turn still yields a valid CLI session id,
-        // and model-mismatched reuse is prevented at lookup time.
+        // and entries are keyed per (session_id, model) so alternating models
+        // no longer destroy each other's entry.
         if let Some(sid) = session_for_completion.cli_session_id() {
             self.remember_opencode_session(&session_id, Some(sid.clone()), model).await;
             tracing::info!(event = "bridge.cli_session.captured", provider_id = %self.id,
@@ -3529,3 +3547,83 @@ impl CliProvider for BridgeCliProvider {
 
 
 
+
+
+// Token-saver unit tests for per-(session,model) stored CLI sessions.
+#[cfg(test)]
+mod token_saver_tests {
+    use super::*;
+    use crate::config::ProviderConfig;
+
+    fn test_provider() -> BridgeCliProvider {
+        let config = ProviderConfig {
+            id: "opencode".to_string(),
+            ..Default::default()
+        };
+        BridgeCliProvider::new(config, None, None, None).expect("test provider")
+    }
+
+    #[tokio::test]
+    async fn mismatch_does_not_evict_other_model() {
+        let p = test_provider();
+        p.remember_opencode_session("sess1", Some("ses_abc".into()), "opencode/model-a").await;
+        p.remember_opencode_session("sess1", Some("ses_xyz".into()), "opencode/model-b").await;
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess1", "opencode/model-a").await,
+            Some("ses_abc".into())
+        );
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess1", "opencode/model-b").await,
+            Some("ses_xyz".into())
+        );
+        // model-a entry still present after model-b lookup (no cross-model eviction)
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess1", "opencode/model-a").await,
+            Some("ses_abc".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn no_entry_returns_none_without_side_effects() {
+        let p = test_provider();
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess_missing", "opencode/model-a").await,
+            None
+        );
+        // nothing was inserted
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess_missing", "opencode/model-a").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_evicts_oldest_per_model_only() {
+        let p = test_provider();
+        const N: usize = 513;
+        for i in 0..N {
+            p.remember_opencode_session(
+                &format!("sess_cap_{}", i),
+                Some(format!("ses_{}", i).into()),
+                "model-a",
+            )
+            .await;
+        }
+        // oldest (sess_cap_0) evicted at capacity for model-a
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess_cap_0", "model-a").await,
+            None
+        );
+        // newest retained
+        assert_eq!(
+            p.stored_opencode_session_for_model(&format!("sess_cap_{}", N - 1), "model-a").await,
+            Some(format!("ses_{}", N - 1).into())
+        );
+        // model-b on the same sessions is untouched (separate key space)
+        p.remember_opencode_session("sess_cap_0", Some("ses_b".into()), "model-b").await;
+        assert_eq!(
+            p.stored_opencode_session_for_model("sess_cap_0", "model-b").await,
+            Some("ses_b".into())
+        );
+    }
+}
