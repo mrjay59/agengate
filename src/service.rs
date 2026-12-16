@@ -3530,6 +3530,7 @@ impl ServiceRegistry {
                 let providers = self.providers.read().await;
                 providers.get(&provider_id_owned).map(|p| p.models()).unwrap_or_default()
             } else { Vec::new() };
+            let model_pins_clone = self.model_pins.clone();
             tokio::spawn(async move {
                 use std::sync::atomic::{AtomicBool, Ordering};
                 let had_meaningful_output = Arc::new(AtomicBool::new(false));
@@ -3557,8 +3558,29 @@ impl ServiceRegistry {
                     let ml = model.to_lowercase();
                     let is_free = ml.ends_with("-free") || ml == "free" || ml.contains("free-forever") || ml.contains("free_forever");
                     if quota_failover_allowed(&req) && (disabled || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever"))) {
-                        let reason = if disabled { "quota_disabled" } else { "free_policy" };
-                        let (to, used_pool_fallback) = if disabled {
+                        // FIX-PIN-STREAM: prefer this session's pinned effective
+                        // model over both the direct free-forever jump and the
+                        // free-pool LB pick, so consecutive turns stay on the
+                        // same model (ses_ resume + delta prompts) instead of
+                        // rotating original<->free-pool every turn.
+                        let pinned_model: Option<String> =
+                            match req.session_id.as_deref().and_then(|sid| model_pins_clone.get(sid)) {
+                                Some(pin) if pin.provider_id == provider_id => Some(pin.model),
+                                _ => None,
+                            };
+                        let pinned_model = match pinned_model {
+                            Some(pm) if ServiceRegistry::quota_model_key(&provider_id, &pm) != model_key => {
+                                let pk = ServiceRegistry::quota_model_key(&provider_id, &pm);
+                                if quota_state_clone.read().await.is_disabled(&pk, now) { None } else { Some(pm) }
+                            }
+                            _ => None,
+                        };
+                        let pin_applied = pinned_model.is_some();
+                        let reason = if pin_applied { "model_pin" } else if disabled { "quota_disabled" } else { "free_policy" };
+                        let (to, used_pool_fallback) = if let Some(pm) = pinned_model {
+                            tracing::info!(event = "model.pin.preferred", session_id = %req.session_id.as_deref().unwrap_or(""), requested = %model, pinned = %pm, "using pinned effective model for session (stream)");
+                            (pm, false)
+                        } else if disabled {
                             // Direct single failover to 9router/free-forever when model is disabled/quota-limited.
                             ("opencode/9router/free-forever".to_string(), true)
                         } else {
@@ -3605,7 +3627,7 @@ impl ServiceRegistry {
                             if let Some(sid) = req.session_id.clone() {
                                 crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
-                            tracing::info!(event="quota.model.reroute", provider_id=%provider_id, from_model=%from, to_model=%model, reason=if disabled {"quota_disabled"} else {"free_policy"}, "Rerouted model");
+                            tracing::info!(event="quota.model.reroute", provider_id=%provider_id, from_model=%from, to_model=%model, reason=%reason, "Rerouted model");
                         } else {
                             model = to;
                             req.model = model.clone();

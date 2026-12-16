@@ -1,5 +1,22 @@
 # Changelog — AgentGate
 
+## 0.3.79 — 2026-12-16
+
+### Gateway: consult session pin in stream pre-turn reroute
+- The stream pre-turn reroute block in `service.rs` previously jumped
+  straight to `9router/free-forever` (quota-disabled path) or the
+  free-pool LB pick (`free_policy` path, still enabled by
+  `reroute_free_models=true` in older node configs) without ever
+  consulting the session's pinned effective model — so pins recorded
+  by the 0.3.78 fix were still bypassed and turns kept rotating
+  models. The block now prefers a healthy pinned model first
+  (`model.pin.preferred`), falling back to the existing paths.
+- Verified live on 0.3.78 before this fix: small/tool/large turns
+  complete without hangs; a disconnect-orphaned tool-call hold now
+  logs `bridge.tool_call.channel_closed` via the sweep and its
+  pending entry is cleaned (0.3.76 behavior confirmed).
+- Tests: 206 lib tests pass.
+
 ## 0.3.78 — 2026-12-16
 
 ### Gateway: record effective-model pin on disconnect-after-output endings
