@@ -29,3 +29,9 @@ logs/
 # Temporary files
 tmp/
 .tmp
+
+# Scratch/eval artifacts (keep one-off debugging out of the repo)
+.eval-local/
+tooltest/
+docs/__agentgate_tooltest_*
+nonexistent-test-gateway.json
