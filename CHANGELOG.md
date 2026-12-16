@@ -1,5 +1,18 @@
 # Changelog — AgentGate
 
+## 0.3.80 — 2026-12-16
+
+### Parser: recover bracket-style textual tool calls instead of leaking raw
+- Textual tool calls emitted as `[Edit]` + JSON payload lines (plus
+  an optional trailing `,{...}` reason object) leaked verbatim as
+  assistant content: recovery was single-line function-call style,
+  and the scrub gate only triggered on `[tool_call`-style markers.
+- The JSON text-part path now accumulates brace-balanced JSON
+  payloads after bracket tool headers and recovers them into
+  structured ToolCalls; unrecoverable bracket blocks are stripped
+  by the scrub backstop (surrounding prose preserved).
+- Tests: 208 lib tests pass (2 new bracket recovery/scrub tests).
+
 ## 0.3.79 — 2026-12-16
 
 ### Gateway: consult session pin in stream pre-turn reroute

@@ -68,6 +68,40 @@ fn is_tool_ish_name(name: &str) -> bool {
         || name.starts_with("default_api.")
 }
 
+/// Bracket-style textual tool call header: `[Edit]`, `[Edit] {...}`.
+/// Returns (raw name, optional same-line remainder) when the bracketed
+/// token looks like a tool name (tool-ish builtins, agentgate_-namespaced,
+/// team_/mcp__/default_api.). Multi-line bodies are handled by callers.
+fn bracket_tool_call_start(line: &str) -> Option<(String, Option<String>)> {
+    let t = line.trim();
+    if !t.starts_with('[') {
+        return None;
+    }
+    let close = t.find(']')?;
+    let name = t[1..close].trim();
+    if name.is_empty()
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+    {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let deprefixed = lower
+        .strip_prefix("agentgate__")
+        .or_else(|| lower.strip_prefix("agentgate_"))
+        .unwrap_or(&lower);
+    if !(is_tool_ish_name(name)
+        || is_tool_ish_name(deprefixed)
+        || lower.starts_with("agentgate_")
+        || lower.starts_with("team_")
+        || lower.starts_with("mcp__")
+        || lower.starts_with("default_api."))
+    {
+        return None;
+    }
+    let rest = t[close + 1..].trim();
+    Some((name.to_string(), if rest.is_empty() { None } else { Some(rest.to_string()) }))
+}
+
 fn is_textual_tool_leak_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() { return false; }
@@ -247,6 +281,7 @@ pub(crate) fn scrub_tool_trace_text(text: &str) -> String {
         && !text.contains("\"function_call\"")
         && !text.contains("\"tool_code\"")
         && !text.contains("default_api.")
+        && !text.lines().any(|l| bracket_tool_call_start(l.trim()).is_some())
     {
         return text.to_string();
     }
@@ -258,6 +293,34 @@ pub(crate) fn scrub_tool_trace_text(text: &str) -> String {
         let trimmed = line.trim_end_matches(['\n', '\r']).trim();
         if is_textual_tool_leak_line(trimmed) {
             i += 1;
+            continue;
+        }
+        if bracket_tool_call_start(trimmed).is_some() {
+            // Bracket-style leaked call ("[Edit]" + JSON payload lines).
+            // Skip the marker, the JSON payload (brace-balanced), and an
+            // optional trailing ",{...}" reason object line.
+            i += 1;
+            let mut depth: i32 = 0;
+            let mut consumed_any = false;
+            while i < lines.len() {
+                let lt = lines[i].trim_end_matches(['\n', '\r']).trim();
+                if depth == 0 {
+                    if lt.starts_with('{') {
+                        depth += json_brace_delta(lt);
+                        if depth < 0 { depth = 0; }
+                        consumed_any = true;
+                        i += 1;
+                        continue;
+                    }
+                    if consumed_any && lt.starts_with(",{") {
+                        i += 1; // reason trailer object (single line)
+                    }
+                    break;
+                }
+                depth += json_brace_delta(lt);
+                if depth < 0 { depth = 0; }
+                i += 1;
+            }
             continue;
         }
         if is_tool_trace_marker(trimmed) || is_bracket_tool_trace_line(trimmed) {
@@ -764,7 +827,62 @@ impl ReasoningParser {
                 let normalized = normalize_line_endings(text);
                 let mut events = self.end_reasoning();
                 let mut text_buf: Vec<String> = Vec::new();
-                for line in normalized.lines() {
+                let raw_lines: Vec<&str> = normalized.lines().collect();
+                let mut idx = 0usize;
+                while idx < raw_lines.len() {
+                    let line = raw_lines[idx];
+                    // Bracket-style multi-line tool call leaked as text:
+                    // "[Edit]\n{...}\n,{...reason...}" — accumulate the JSON
+                    // payload (brace-balanced) and recover it as a structured
+                    // ToolCall via the single-line recovery path.
+                    if let Some((bname, first_rest)) = bracket_tool_call_start(line) {
+                        let mut args_buf = String::new();
+                        let mut started = false;
+                        if let Some(rest) = &first_rest {
+                            args_buf.push_str(rest);
+                            started = true;
+                        }
+                        let mut depth = if args_buf.is_empty() { 0 } else { json_brace_delta(args_buf.trim()) };
+                        if depth < 0 { depth = 0; }
+                        let mut j = idx + 1;
+                        while j < raw_lines.len() && (depth > 0 || !started) {
+                            let lt = raw_lines[j].trim();
+                            if !started && !lt.starts_with('{') {
+                                break; // payload must begin with a JSON object line
+                            }
+                            started = true;
+                            if !args_buf.is_empty() {
+                                args_buf.push('\n');
+                            }
+                            args_buf.push_str(raw_lines[j]);
+                            depth += json_brace_delta(lt);
+                            if depth < 0 { depth = 0; }
+                            j += 1;
+                        }
+                        let trailer = j < raw_lines.len() && raw_lines[j].trim().starts_with(",{");
+                        let recovered = if args_buf.trim().starts_with('{') {
+                            serde_json::from_str::<serde_json::Value>(&args_buf).ok().and_then(|v| {
+                                self.try_recover_tool_call(&format!("{}({})", bname, v.to_string()))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(recovered) = recovered {
+                            if !text_buf.is_empty() {
+                                let cleaned = scrub_tool_trace_text(&text_buf.join("\n"));
+                                text_buf.clear();
+                                if !cleaned.trim().is_empty() {
+                                    events.push(RunEvent::Text { text: cleaned });
+                                }
+                            }
+                            events.extend(recovered);
+                            idx = j + if trailer { 1 } else { 0 };
+                            continue;
+                        }
+                        // Not recoverable (unknown tool / bad JSON): fall
+                        // through to ordinary line handling; the scrub
+                        // backstop strips bracket blocks at flush time.
+                    }
                     if let Some(recovered) = self.try_recover_tool_call(line.trim()) {
                         if !text_buf.is_empty() {
                             let cleaned = scrub_tool_trace_text(&text_buf.join("\n"));
@@ -777,6 +895,7 @@ impl ReasoningParser {
                     } else {
                         text_buf.push(line.to_string());
                     }
+                    idx += 1;
                 }
                 if !text_buf.is_empty() {
                     let cleaned = scrub_tool_trace_text(&text_buf.join("\n"));
@@ -1349,6 +1468,27 @@ mod tests {
         let text: String = out.iter().filter_map(|e| match e { RunEvent::Text { text } => Some(text.as_str()), _ => None }).collect();
         assert!(text.contains("checking files"), "prose preserved: {text}");
         assert!(!text.contains("agentgate_Glob"), "raw call must not leak as text: {text}");
+    }
+
+    #[test]
+    fn opencode_json_text_part_recovers_bracket_edit_call() {
+        let mut p = ReasoningParser::new();
+        p.with_client_tools(vec!["Edit".to_string()]);
+        let leaked = "[Edit]\n{\"file_path\":\"a.ts\",\"content\":\"x\"}\n,{\"reason\":\"why\"}";
+        let line = format!("{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":{}}}}}", serde_json::to_string(leaked).unwrap());
+        let out = p.parse_line(&line);
+        let calls: Vec<_> = out.iter().filter_map(|e| match e { RunEvent::ToolCalls { calls } => Some(calls.clone()), _ => None }).flatten().collect();
+        assert_eq!(calls.len(), 1, "bracket call recovered: {out:?}");
+        assert_eq!(calls[0].function.name, "Edit");
+        assert!(calls[0].function.arguments.contains("a.ts"));
+        let text: String = out.iter().filter_map(|e| match e { RunEvent::Text { text } => Some(text.as_str()), _ => None }).collect();
+        assert!(!text.contains("[Edit]") && !text.contains("file_path"), "raw bracket call must not leak: {text}");
+    }
+
+    #[test]
+    fn scrub_strips_bracket_tool_block_but_keeps_prose() {
+        let cleaned = scrub_tool_trace_text("[Edit]\n{\"file_path\":\"a.ts\"}\n,{\"reason\":\"r\"}\nhello world");
+        assert_eq!(cleaned.trim(), "hello world");
     }
 
     #[test]
