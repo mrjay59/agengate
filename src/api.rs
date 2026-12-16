@@ -409,6 +409,22 @@ fn master_http_failover_plan(
     Some((pid, model))
 }
 
+/// FIX-PIN-DISCONNECT: decide whether a finished stream should record the
+/// session's effective model pin. Clean endings always record. Endings
+/// with a recorded usage error still record when the stream demonstrably
+/// produced output (tool calls delivered to the client, or any tokens
+/// consumed): ACP clients routinely disconnect after receiving
+/// tool_calls in order to execute them, and requiring a clean end meant
+/// pins were almost never recorded for teammate traffic.
+fn should_record_model_pin(
+    usage_error_is_none: bool,
+    tool_calls_finished: bool,
+    usage_in: u64,
+    usage_out: u64,
+) -> bool {
+    usage_error_is_none || tool_calls_finished || usage_in > 0 || usage_out > 0
+}
+
 async fn chat_completions(
     State(registry): State<Arc<ServiceRegistry>>,
     headers: HeaderMap,
@@ -1201,6 +1217,11 @@ async fn chat_completions(
 
             // Error/timeout paths already emitted their terminal chunk(s) and [DONE].
             if terminated_by_error {
+                if should_record_model_pin(false, tool_calls_finished, usage_in, usage_out) {
+                    if let Some(sid) = request_for_retry.session_id.as_deref() {
+                        registry_clone.model_pins.record(sid, &attempt_model, &usage_provider);
+                    }
+                }
                 record_stream_usage!(usage_error.take().or_else(|| Some("stream_timeout".to_string())));
                 crate::metrics::init_metrics().mark_run_ended();
                 info!(event = "run.end", run_id = %stream_run_id, tool_calls = tool_calls_finished, terminated_by_error = true, prompt_tokens = usage_in, completion_tokens = usage_out, input_bytes = usage_in_bytes, output_bytes = usage_out_bytes);
@@ -1229,7 +1250,7 @@ async fn chat_completions(
             let _ = tx
                 .send(Ok(axum::response::sse::Event::default().data("[DONE]")))
                 .await;
-            if usage_error.is_none() {
+            if should_record_model_pin(usage_error.is_none(), tool_calls_finished, usage_in, usage_out) {
                 if let Some(sid) = request_for_retry.session_id.as_deref() {
                     registry_clone.model_pins.record(sid, &attempt_model, &usage_provider);
                 }
@@ -2209,7 +2230,7 @@ async fn bridge_resolve(
 
 #[cfg(test)]
 mod auto_session_id_tests {
-    use super::{derive_auto_session_id, master_http_failover_plan};
+    use super::{derive_auto_session_id, master_http_failover_plan, should_record_model_pin};
     use crate::types::{ChatMessage, MessageRole};
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {
@@ -2218,6 +2239,22 @@ mod auto_session_id_tests {
             content: Some(content.to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pin_recorded_on_disconnect_after_output() {
+        // Clean ending always records.
+        assert!(should_record_model_pin(true, false, 0, 0));
+        // ACP pattern: client disconnects after tool_calls delivered
+        // (usage error recorded) — pin must still record.
+        assert!(should_record_model_pin(false, true, 0, 0));
+        // Tokens consumed but stream errored afterwards — still an
+        // effective (working) model for this session.
+        assert!(should_record_model_pin(false, false, 120, 40));
+        assert!(should_record_model_pin(false, false, 0, 5));
+        // Nothing produced and stream errored: do not pin a model that
+        // never demonstrably worked.
+        assert!(!should_record_model_pin(false, false, 0, 0));
     }
 
     #[test]

@@ -1,5 +1,18 @@
 # Changelog — AgentGate
 
+## 0.3.78 — 2026-12-16
+
+### Gateway: record effective-model pin on disconnect-after-output endings
+- Stream pin recording no longer requires a clean stream end: when a
+  stream produced tool-calls or consumed tokens, the effective model
+  is pinned even if the ending recorded a usage error (the normal ACP
+  pattern, where the client disconnects after receiving tool_calls
+  to execute them). Previously pins were almost never recorded for
+  teammate traffic (`model.pin.preferred` stayed 0), so every turn
+  cold-started on the requested model again.
+- Root-cause analysis: `reports/CONTEXT-LOSS-INVESTIGATION.md`.
+- Tests: 206 lib tests pass (1 new pin-predicate test).
+
 ## 0.3.77 — 2026-12-16
 
 ### Portal: Add Provider from 9router catalog
