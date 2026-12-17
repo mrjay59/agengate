@@ -10,6 +10,7 @@ Status dibuat lead setelah verifikasi diff, test, dan metrik log live kedua node
 | 1 | Timeout HTTP payload besar ke 9router | Mitigasi config LIVE di node-ai; fix kode ter-commit `a819ca6` dan **ter-deploy semua node 2026-12-17** |
 | 2 | Gap context-loss pasca 0.3.81 | Fix kode #2a+#2b ter-commit `3b3675f` dan **ter-deploy semua node sebagai 0.3.82 (2026-12-17)**; sisa opsional: persistensi pin/sesi, stabilitas `derive_auto_session_id`, render caps |
 | 3 | Model mati `seaglass-alpha-free` / watcher tidak mem-prune katalog | Scrub config **selesai**; fix kode (classifier + live catalog + ordering) ikut `3b3675f`, ter-deploy sebagai 0.3.82 |
+| 4 | Context-continuity: `clear_cli_session_for_chain` nonaktif saat reroute (Fix 4) | Nonaktif di `service.rs` (2 titik: unavailable reroute & quota reroute); ter-commit `47830c2`, ter-deploy semua node sebagai 0.3.82 |
 
 ---
 
