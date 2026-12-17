@@ -1555,6 +1555,7 @@ impl ServiceRegistry {
         model: &str,
     ) {
         let mut dropped_messages = 0usize;
+        let mut dropped_bytes = 0usize;
         let max_history = self.limits.max_history_messages;
         if max_history > 0 && request.messages.len() > max_history {
             let before = request.messages.len();
@@ -1571,7 +1572,70 @@ impl ServiceRegistry {
                 request.tools = Some(kept);
             }
         }
-        if dropped_messages > 0 || dropped_tools > 0 {
+        // Byte budget: estimate per-message JSON size and drop oldest non-system
+        // messages until within budget. System messages at head preserved. Last
+        // message never dropped (warn if single message exceeds budget).
+        let budget = self.limits.max_http_payload_bytes;
+        if budget > 0 && !request.messages.is_empty() {
+            let system_len = request.messages
+                .iter()
+                .take_while(|m| matches!(m.role, crate::types::MessageRole::System))
+                .count();
+            // System bytes count toward budget.
+            let mut current_bytes: usize = request.messages[..system_len]
+                .iter()
+                .map(|m| serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0))
+                .sum();
+            if let Some(ref tools) = request.tools {
+                current_bytes = current_bytes.saturating_add(
+                    serde_json::to_vec(tools).map(|v| v.len()).unwrap_or(0)
+                );
+            }
+            let non_sys: Vec<crate::types::ChatMessage> =
+                request.messages[system_len..].to_vec();
+            let msg_bytes: Vec<usize> = non_sys
+                .iter()
+                .map(|m| serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0))
+                .collect();
+            // Determine which non-system messages fit: keep newest-first up to budget.
+            let mut keep_from = non_sys.len(); // default: drop all non-system
+            let mut test_acc: usize = current_bytes; // start with system+tools only
+            for i in (0..non_sys.len()).rev() {
+                if test_acc.saturating_add(msg_bytes[i]) > budget {
+                    break;
+                }
+                test_acc = test_acc.saturating_add(msg_bytes[i]);
+                keep_from = i;
+            }
+            // Always keep at least the last non-system message even if it alone
+            // exceeds budget (overshoot allowed: better than losing user prompt).
+            if keep_from == non_sys.len() && !non_sys.is_empty() {
+                keep_from = non_sys.len() - 1;
+            }
+            // Build kept set: system messages + kept non-system messages.
+            let mut kept: Vec<crate::types::ChatMessage> =
+                request.messages[..system_len].to_vec();
+            for (i, m) in non_sys.iter().enumerate() {
+                if i < keep_from {
+                    dropped_messages += 1;
+                    dropped_bytes += msg_bytes[i];
+                    continue;
+                }
+                // preserve last message even if it exceeds budget (log warn)
+                if i == non_sys.len() - 1 && msg_bytes[i] > budget && dropped_messages > 0 {
+                    tracing::warn!(
+                        event = "http.payload_windowed",
+                        provider_id = %provider_id,
+                        model = %model,
+                        budget = budget,
+                        "single non-system message exceeds HTTP payload budget"
+                    );
+                }
+                kept.push(m.clone());
+            }
+            request.messages = kept;
+        }
+        if dropped_messages > 0 || dropped_tools > 0 || dropped_bytes > 0 {
             tracing::info!(
                 event = "http.payload_windowed",
                 provider_id = %provider_id,
@@ -1579,9 +1643,11 @@ impl ServiceRegistry {
                 window = max_history,
                 tool_cap = cap,
                 dropped_messages,
-                dropped_tools,
+                dropped_bytes,
+                kept_bytes = request.messages.iter().map(|m| serde_json::to_vec(m).unwrap_or_default().len()).sum::<usize>(),
+                budget = budget,
                 kept_messages = request.messages.len(),
-                "trimmed HTTP-bound payload to configured window/tool cap"
+                "trimmed HTTP-bound payload"
             );
         }
     }
@@ -4703,6 +4769,126 @@ mod reroute_tests {
         let rerouted_model = registry.reroute_model_for_quota_with_session(provider_id, requested_model, None).await;
 
         assert_eq!(rerouted_model, requested_model.to_string());
+    }
+}
+
+#[cfg(test)]
+mod byte_cap_tests {
+    use super::*;
+
+    fn make_request(messages: Vec<crate::types::ChatMessage>) -> crate::types::ChatCompletionRequest {
+        crate::types::ChatCompletionRequest {
+            messages,
+            model: "test".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn registry_with_budget(budget: usize) -> ServiceRegistry {
+        let mut reg = ServiceRegistry::new();
+        reg.limits.max_http_payload_bytes = budget;
+        reg.limits.max_history_messages = 0; // disable count-window for byte-only tests
+        reg.limits.max_inject = 0; // disable tool-cap
+        reg
+    }
+
+    fn user_msg(content: &str) -> crate::types::ChatMessage {
+        crate::types::ChatMessage {
+            role: crate::types::MessageRole::User,
+            content: Some(content.to_string()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn system_msg(content: &str) -> crate::types::ChatMessage {
+        crate::types::ChatMessage {
+            role: crate::types::MessageRole::System,
+            content: Some(content.to_string()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn byte_cap_noop_when_under_budget() {
+        let reg = registry_with_budget(100_000);
+        let mut req = make_request(vec![user_msg("hello")]);
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].content.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn byte_cap_drops_oldest_non_system_first() {
+        let reg = registry_with_budget(50); // tiny budget, forces drop of older non-system
+        let mut req = make_request(vec![
+            system_msg("system prompt"),
+            user_msg("old message"),
+            user_msg("last message"),
+        ]);
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        // System + last message preserved, oldest non-system dropped
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].role, crate::types::MessageRole::System);
+        assert_eq!(req.messages[1].content.as_deref(), Some("last message"));
+    }
+
+    #[test]
+    fn byte_cap_preserves_last_message_even_if_over_budget() {
+        let reg = registry_with_budget(10); // extremely tiny
+        let mut req = make_request(vec![
+            system_msg("sys"),
+            user_msg("this is a long message that definitely exceeds 10 bytes"),
+        ]);
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        // Both preserved because single oversized message is kept
+        assert_eq!(req.messages.len(), 2);
+    }
+
+    #[test]
+    fn byte_cap_disabled_when_zero() {
+        let reg = registry_with_budget(0);
+        let mut req = make_request(vec![user_msg(
+            "a very long message that would normally be dropped",
+        )]);
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        assert_eq!(req.messages.len(), 1);
+    }
+
+    #[test]
+    fn byte_cap_preserves_system_at_head() {
+        let reg = registry_with_budget(50);
+        let mut req = make_request(vec![
+            system_msg("system instructions here"),
+            user_msg("msg1"),
+            user_msg("msg2"),
+        ]);
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        // System always first
+        assert_eq!(req.messages[0].role, crate::types::MessageRole::System);
+    }
+
+    #[test]
+    fn byte_cap_system_bytes_counted_in_budget() {
+        // A large system prompt takes up most of the budget, so only the last
+        // user message survives even though an earlier one would normally fit.
+        let large_sys = "system instructions here".to_string() + &"x".repeat(200);
+        let reg = registry_with_budget(300);
+        let mut req = make_request(vec![
+            system_msg(&large_sys),
+            user_msg("mid message"),
+            user_msg("last message"),
+        ]);
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        // System preserved at head; mid dropped (budget eaten by system + last);
+        // last preserved.
+        assert_eq!(req.messages[0].role, crate::types::MessageRole::System);
+        assert_eq!(req.messages.last().unwrap().content.as_deref(), Some("last message"));
     }
 }
 

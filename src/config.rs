@@ -119,6 +119,10 @@ pub struct LimitsConfig {
     /// Older messages are dropped before budget packing; 0 means unlimited.
     #[serde(default = "default_max_history_messages")]
     pub max_history_messages: usize,
+    /// Maximum bytes for the total HTTP payload (JSON serialized messages).
+    /// Prevents 120s+ timeouts on 9router for huge prompts. 0 = disabled.
+    #[serde(default = "default_max_http_payload_bytes")]
+    pub max_http_payload_bytes: usize,
     /// Minimal toolset mode: skip non-essential built-in tools and prefer
     /// client-registered tools to reduce per-turn schema/token overhead.
     #[serde(default)]
@@ -139,6 +143,7 @@ impl Default for LimitsConfig {
             max_result_bytes: default_max_result_bytes(),
             max_prompt_chars: default_max_prompt_chars(),
             max_history_messages: default_max_history_messages(),
+            max_http_payload_bytes: default_max_http_payload_bytes(),
             minimal_toolset: false,
             priority_tool_prefixes: Vec::new(),
         }
@@ -269,6 +274,7 @@ fn default_65536() -> usize { 65536 }
 fn default_max_result_bytes() -> usize { 32768 }
 fn default_max_prompt_chars() -> usize { 24000 }
 fn default_max_history_messages() -> usize { 12 }
+fn default_max_http_payload_bytes() -> usize { 262144 }
 
 impl Default for RoutingConfig {
     fn default() -> Self {
