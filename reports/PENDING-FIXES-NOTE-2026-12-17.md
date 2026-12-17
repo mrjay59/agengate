@@ -7,8 +7,8 @@ Status dibuat lead setelah verifikasi diff, test, dan metrik log live kedua node
 
 | # | Perbaikan | Status |
 |---|---|---|
-| 1 | Timeout HTTP payload besar ke 9router | Mitigasi config LIVE di node-ai; fix kode byte-budget selesai di working tree, menunggu revisi lead lalu commit+deploy |
-| 2 | Gap context-loss pasca 0.3.81 | Investigasi selesai; fix kode belum dikerjakan (antre setelah revisi #1) |
+| 1 | Timeout HTTP payload besar ke 9router | Mitigasi config LIVE di node-ai; fix kode byte-budget ter-commit `a819ca6`, deploy menunggu jendela restart |
+| 2 | Gap context-loss pasca 0.3.81 | Investigasi selesai; fix kode ditugaskan ke Core (task `01a28361-b422-71c0-9051-dfe40cae65f2`) |
 | 3 | Model mati `seaglass-alpha-free` / watcher tidak mem-prune katalog | Scrub config semua node menunggu konfirmasi jendela restart user; fix kode menyatu dengan #2 |
 
 ---
@@ -26,15 +26,14 @@ default `src/config.rs:839`/`src/provider/mappings.rs:162`) habis oleh payload
   `retry_backoff_ms = [2000]`, `stream_idle_timeout_secs = 120`.
   Backup: `agentgate.toml.bak-20261217-timeout`. Terverifikasi: service active,
   `/health` ok, chat kecil end-to-end 200 dalam 3,3 dtk.
-- [ ] **Fix kode byte-budget**: `max_http_payload_bytes` (default 262144) di
+- [x] **Fix kode byte-budget**: `max_http_payload_bytes` (default 262144) di
   `LimitsConfig` (`src/config.rs`) + byte budget di `apply_http_payload_window`
-  (`src/service.rs`). Implementasi Core selesai di working tree; 5 unit test
-  terverifikasi lulus oleh lead (`cargo test --lib byte_cap`).
-  **Revisi diminta lead sebelum commit:** (a) `dropped_bytes` ter-shadow di
-  blok dalam sehingga log selalu 0; (b) budget belum menghitung byte pesan
-  system dan definisi tools; (c) nama event log berubah dari
-  `http.payload_windowed` — pertahankan nama lama demi kompatibilitas metrik,
-  tambahkan field byte. Lalu commit + deploy bertahap.
+  (`src/service.rs`). Revisi lead selesai: shadow `dropped_bytes` diperbaiki,
+  byte pesan system + tools masuk hitungan budget, nama event tetap
+  `http.payload_windowed` dengan field byte baru. 6 unit test terverifikasi
+  lulus oleh lead (`cargo test --lib byte_cap`). **Ter-commit `a819ca6`**
+  (pushed ke `recover`). Deploy ke node menunggu jendela restart yang sama
+  dengan Fix 2/3 + scrub config (lihat bawah).
 
 ## Fix 2 — Gap context-loss pasca 0.3.78–0.3.81
 
