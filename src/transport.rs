@@ -51,6 +51,8 @@ pub enum TransportErrorClass {
     /// Upstream emitted an invalid stream event (e.g. non-string delta.content).
     /// Transient: a retry often yields a valid frame when no output was sent yet.
     InvalidOutput,
+    /// Upstream model unavailable or no-route error (e.g. provider.no-route).
+    ProviderError,
     /// Unclassified.
     Other,
 }
@@ -70,6 +72,7 @@ impl TransportErrorClass {
             TransportErrorClass::Io => "io",
             TransportErrorClass::Aborted => "aborted",
             TransportErrorClass::InvalidOutput => "invalid_output",
+            TransportErrorClass::ProviderError => "provider_error",
             TransportErrorClass::Other => "other",
         }
     }
@@ -154,6 +157,13 @@ pub fn classify_message(message: &str) -> TransportErrorClass {
         || (s.contains("delta.content") && s.contains("expected string"))
     {
         return TransportErrorClass::InvalidOutput;
+    }
+    if s.contains("model is unavailable")
+        || s.contains("model unavailable")
+        || s.contains("provider.no-route")
+        || s.contains("upstream request failed: model is unavailable")
+    {
+        return TransportErrorClass::ProviderError;
     }
     if s.contains("timed out") || s.contains("timeout") || s.contains("elapsed") {
         return TransportErrorClass::Timeout;

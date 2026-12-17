@@ -1841,6 +1841,7 @@ fn is_pipe_broken(err: &anyhow::Error) -> bool {
 pub struct BridgeCliProvider {
     pub id: String,
     pub bin: Option<String>,
+    pub models_cmd: Option<Vec<String>>,
     pub models: Vec<String>,
     pub is_available: bool,
     factory: Box<dyn crate::provider::bridge::BridgeProviderFactory + Send + Sync>,
@@ -2043,6 +2044,7 @@ impl BridgeCliProvider {
         Some(Self {
             id: config.id,
             bin: config.bin.clone(),
+            models_cmd: config.models_cmd.clone(),
             models: config.models.clone(),
             is_available: false,
             factory,
@@ -2374,8 +2376,61 @@ impl CliProvider for BridgeCliProvider {
     }
 
     async fn scan_models(&self) -> Result<Vec<String>, anyhow::Error> {
-        // For bridge providers, return configured models (CLI agents don't typically have model listing)
-        Ok(self.models.clone())
+        let provider_id = self.id.clone();
+        let models_cmd = self.models_cmd.clone();
+        let bin = self.bin.clone();
+        let config_models = self.models.clone();
+        let provider_id_inner = provider_id.clone();
+        let config_models_inner = config_models.clone();
+
+        // Run the blocking command in a blocking task, mirroring CliProviderImpl::scan_models
+        let result = tokio::task::spawn_blocking(move || -> Result<Vec<String>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            tracing::info!(provider = %provider_id_inner, "scan_models: starting (bridge)");
+
+            if let Some(cmds) = &models_cmd {
+                if cmds.is_empty() {
+                    tracing::info!(provider = %provider_id_inner, elapsed_ms = %start.elapsed().as_millis(), "scan_models: empty models_cmd, returning config models");
+                    return Ok(config_models_inner);
+                }
+
+                let bin = bin.ok_or_else(|| {
+                    anyhow::anyhow!("No binary configured for provider {}", provider_id_inner)
+                })?;
+                tracing::debug!(provider = %provider_id_inner, bin = %bin, cmd = ?cmds, "scan_models: executing command");
+
+                let output = execute_cmd_static(&bin, cmds)?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.is_empty() {
+                    tracing::debug!(provider = %provider_id_inner, stderr = %stderr, "scan_models: command stderr");
+                }
+
+                let models = parse_models_output_static(&stdout, &provider_id_inner);
+                tracing::info!(provider = %provider_id_inner, models_found = models.len(), elapsed_ms = %start.elapsed().as_millis(), "scan_models: completed");
+
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+
+                tracing::info!(provider = %provider_id_inner, "scan_models: no models found, falling back to config");
+                return Ok(config_models_inner);
+            }
+
+            Ok(config_models_inner)
+        }).await;
+
+        match result {
+            Ok(Ok(models)) => Ok(models),
+            Ok(Err(e)) => {
+                tracing::warn!(provider = %provider_id, error = %e, "scan_models: command failed, using config models");
+                Ok(config_models)
+            }
+            Err(e) => {
+                tracing::error!(provider = %provider_id, error = %e, "scan_models: task join error, using config models");
+                Ok(config_models)
+            }
+        }
     }
 
     async fn send_chat_completion(

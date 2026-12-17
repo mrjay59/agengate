@@ -181,10 +181,36 @@ fn is_transient_bridge_error(e: &str) -> bool {
 /// A broken pipe / readiness failure that happens *after* the client hung up
 /// must not trigger another CLI spawn (retry or failover): nobody reads the
 /// result and the extra child process pushes the cgroup toward TasksMax.
+///
+/// EXCEPTION: availability errors (model unavailable / provider.no-route) and
+/// quota errors (free-limit / HTTP 429) must still be recorded as provider
+/// disable/cooldown even when the client is gone, so the model doesn't stay in
+/// rotation for the next request. These return `false` (do not skip).
 fn skip_retry_when_client_gone(client_gone: bool, error: &str) -> bool {
-    if !client_gone { return false; }
+    if !client_gone {
+        return false;
+    }
+    // Availability/quota errors must be recorded regardless of client state
+    // so failover/cooldown still happens for subsequent requests.
+    if is_unavailable_error(error) || is_quota_error(error) {
+        return false;
+    }
     // Any error is skip-worthy once the only consumer has disconnected.
     !error.is_empty()
+}
+
+/// FIX-CLIENT-DISCONNECT: returns true if the failover spawn should be skipped
+/// because the client disconnected AFTER recording a disable/cooldown for an
+/// unavailable or quota error. In that case, the disable has already been
+/// recorded for the next request; spawning a new CLI is useless and pushes the
+/// cgroup toward TasksMax (the forwarder would immediately break via
+/// outer_tx.closed()).
+///
+/// `client_gone` — true if `tx.is_closed()` at this point.
+/// `unavailable_or_quota` — true if the current error is an unavailable or quota error.
+/// Returns true (skip spawn) only when both are true.
+pub fn should_skip_failover_spawn(client_gone: bool, unavailable_or_quota: bool) -> bool {
+    client_gone && unavailable_or_quota
 }
 
 /// What the client is allowed to see for a *terminal* provider stream error.
@@ -1644,6 +1670,7 @@ impl ServiceRegistry {
                 tool_cap = cap,
                 dropped_messages,
                 dropped_bytes,
+                dropped_tools,
                 kept_bytes = request.messages.iter().map(|m| serde_json::to_vec(m).unwrap_or_default().len()).sum::<usize>(),
                 budget = budget,
                 kept_messages = request.messages.len(),
@@ -3967,6 +3994,13 @@ impl ServiceRegistry {
                             }
                             run_for_park = returned_run;
                             had_meaningful_output.store(false, Ordering::Relaxed);
+                            // FIX-CLIENT-DISCONNECT: if client disconnected after recording disable, skip failover spawn
+                            if should_skip_failover_spawn(tx.is_closed(), true) {
+                                tracing::info!(target: "agentgate.transport", provider_id = %provider_id, model = %model,
+                                    "client disconnected after recording disable; skipping failover spawn");
+                                crate::metrics::init_metrics().record_error("bridge_transport_client_gone", "skip");
+                                break;
+                            }
                             continue;
                         }
                         // FIX-FAILOVER-UNAVAILABLE: handle "model is unavailable" errors
@@ -4033,6 +4067,13 @@ impl ServiceRegistry {
                             }
                             run_for_park = returned_run;
                             had_meaningful_output.store(false, Ordering::Relaxed);
+                            // FIX-CLIENT-DISCONNECT: if client disconnected after recording disable, skip failover spawn
+                            if should_skip_failover_spawn(tx.is_closed(), true) {
+                                tracing::info!(target: "agentgate.transport", provider_id = %provider_id, model = %model,
+                                    "client disconnected after recording disable; skipping failover spawn");
+                                crate::metrics::init_metrics().record_error("bridge_transport_client_gone", "skip");
+                                break;
+                            }
                             continue;
                         }
                         // FIX-PIPE-RETRY: dead-child broken pipe / readiness before
@@ -4889,6 +4930,24 @@ mod byte_cap_tests {
         // last preserved.
         assert_eq!(req.messages[0].role, crate::types::MessageRole::System);
         assert_eq!(req.messages.last().unwrap().content.as_deref(), Some("last message"));
+    }
+}
+
+#[cfg(test)]
+mod skip_failover_spawn_tests {
+    use super::should_skip_failover_spawn;
+
+    #[test]
+    fn test_skip_failover_spawn() {
+        // Client not gone, should not skip
+        assert_eq!(should_skip_failover_spawn(false, false), false);
+        assert_eq!(should_skip_failover_spawn(false, true), false);
+
+        // Client gone, but no unavailable/quota error, should not skip (to allow other retries/failovers)
+        assert_eq!(should_skip_failover_spawn(true, false), false);
+
+        // Client gone AND unavailable/quota error, should skip
+        assert_eq!(should_skip_failover_spawn(true, true), true);
     }
 }
 
