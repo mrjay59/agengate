@@ -2423,9 +2423,10 @@ impl ServiceRegistry {
                     model = "opencode/9router/free-forever".to_string();
                     request.model = model.clone();
                     request.agentgate_force_fresh_cli_session = true;
-                    if let Some(sid) = request.session_id.clone() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
-                    }
+                    // ponytail: clear_cli_session_for_chain on unavailable reroute. Add when opencode run supports full resume of partial CLI context.
+                    // if let Some(sid) = request.session_id.clone() {
+                    //     crate::provider::clear_cli_session_for_chain(&sid).await;
+                    // }
                     tracing::warn!(
                         provider_id = %provider_id,
                         from_model = %from_model,
@@ -2446,9 +2447,10 @@ impl ServiceRegistry {
                     model = "opencode/9router/free-forever".to_string();
                     request.model = model.clone();
                     request.agentgate_force_fresh_cli_session = true;
-                    if let Some(sid) = request.session_id.clone() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
-                    }
+                    // ponytail: clear_cli_session_for_chain on quota reroute. Add when opencode run supports full resume of partial CLI context.
+                    // if let Some(sid) = request.session_id.clone() {
+                    //     crate::provider::clear_cli_session_for_chain(&sid).await;
+                    // }
                     tracing::warn!(
                         provider_id = %provider_id,
                         from_model = %from_model,
