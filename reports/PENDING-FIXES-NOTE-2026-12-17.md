@@ -8,8 +8,8 @@ Status dibuat lead setelah verifikasi diff, test, dan metrik log live kedua node
 | # | Perbaikan | Status |
 |---|---|---|
 | 1 | Timeout HTTP payload besar ke 9router | Mitigasi config LIVE di node-ai; fix kode ter-commit `a819ca6` dan **ter-deploy semua node 2026-12-17** |
-| 2 | Gap context-loss pasca 0.3.81 | Investigasi selesai; fix kode ditugaskan ke Core (task `01a28361-b422-71c0-9051-dfe40cae65f2`), belum ter-deploy |
-| 3 | Model mati `seaglass-alpha-free` / watcher tidak mem-prune katalog | Scrub config semua node **selesai 2026-12-17**; fix kode menyatu dengan #2 |
+| 2 | Gap context-loss pasca 0.3.81 | Fix kode #2a+#2b ter-commit `3b3675f` dan **ter-deploy semua node sebagai 0.3.82 (2026-12-17)**; sisa opsional: persistensi pin/sesi, stabilitas `derive_auto_session_id`, render caps |
+| 3 | Model mati `seaglass-alpha-free` / watcher tidak mem-prune katalog | Scrub config **selesai**; fix kode (classifier + live catalog + ordering) ikut `3b3675f`, ter-deploy sebagai 0.3.82 |
 
 ---
 
@@ -56,8 +56,14 @@ node-ai `http.payload_windowed` = 702. Resume kini jalan sebagian (sebelumnya
 - [ ] Akar `pin.preferred = 0`: bypass reroute kuota + tiadanya sinkronisasi
   katalog live (analisis Runtime, laporan reinvestigasi §2–3).
 
-Implementasi fix #2 dijadwalkan setelah revisi Fix 1 (file yang sama:
-`src/service.rs`, `src/provider.rs`), oleh Core-Cluster Dev.
+Implementasi Core selesai dan terverifikasi lead (218 lib tests lulus):
+exception unavailable/quota di `skip_retry_when_client_gone` disertai
+helper `should_skip_failover_spawn` — disable/cooldown tetap tercatat,
+spawn failover dilewati bila client pergi. Ter-commit `3b3675f`,
+ter-deploy semua node sebagai **0.3.82** (Linux sha256 `ef6822e4…44f74a`,
+Windows `6a4778d6…04809`). Item persistensi pin/sesi, stabilitas
+`derive_auto_session_id`, dan render caps tetap terbuka sebagai pekerjaan
+lanjutan opsional.
 
 ## Fix 3 — Model mati `opencode/seaglass-alpha-free` (watcher ≠ updater TOML)
 
@@ -78,7 +84,7 @@ Implementasi fix #2 dijadwalkan setelah revisi Fix 1 (file yang sama:
   node). Backup per node: `*.bak-20261217-seaglass-scrub`. Terverifikasi:
   `seaglass` = 0 di config dan di `/v1/models` semua node; semua service
   health ok.
-- [ ] **Kode**: menyatu dengan Fix 2 — perlakukan unavailable sebelum cek
-  client-gone (minimal disable+cooldown tetap dicatat), klasifikasikan
-  "model unavailable" di `transport::classify_message` (saat ini `Other`),
-  dan hubungkan refresh katalog bridge provider ke scan live.
+- [x] **Kode**: menyatu dengan Fix 2 — ter-commit `3b3675f`, ter-deploy
+  sebagai 0.3.82: unavailable/quota tetap dicatat disable walau client pergi
+  (tanpa spawn failover), `ProviderError` di `transport::classify_message`,
+  refresh katalog bridge provider kini scan live `models_cmd`.
