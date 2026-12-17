@@ -7,9 +7,9 @@ Status dibuat lead setelah verifikasi diff, test, dan metrik log live kedua node
 
 | # | Perbaikan | Status |
 |---|---|---|
-| 1 | Timeout HTTP payload besar ke 9router | Mitigasi config LIVE di node-ai; fix kode byte-budget ter-commit `a819ca6`, deploy menunggu jendela restart |
-| 2 | Gap context-loss pasca 0.3.81 | Investigasi selesai; fix kode ditugaskan ke Core (task `01a28361-b422-71c0-9051-dfe40cae65f2`) |
-| 3 | Model mati `seaglass-alpha-free` / watcher tidak mem-prune katalog | Scrub config semua node menunggu konfirmasi jendela restart user; fix kode menyatu dengan #2 |
+| 1 | Timeout HTTP payload besar ke 9router | Mitigasi config LIVE di node-ai; fix kode ter-commit `a819ca6` dan **ter-deploy semua node 2026-12-17** |
+| 2 | Gap context-loss pasca 0.3.81 | Investigasi selesai; fix kode ditugaskan ke Core (task `01a28361-b422-71c0-9051-dfe40cae65f2`), belum ter-deploy |
+| 3 | Model mati `seaglass-alpha-free` / watcher tidak mem-prune katalog | Scrub config semua node **selesai 2026-12-17**; fix kode menyatu dengan #2 |
 
 ---
 
@@ -32,8 +32,9 @@ default `src/config.rs:839`/`src/provider/mappings.rs:162`) habis oleh payload
   byte pesan system + tools masuk hitungan budget, nama event tetap
   `http.payload_windowed` dengan field byte baru. 6 unit test terverifikasi
   lulus oleh lead (`cargo test --lib byte_cap`). **Ter-commit `a819ca6`**
-  (pushed ke `recover`). Deploy ke node menunggu jendela restart yang sama
-  dengan Fix 2/3 + scrub config (lihat bawah).
+  (pushed ke `recover`). **Ter-deploy ke semua node 2026-12-17** atas
+  konfirmasi user (Linux sha256 `c60c800a…f6b7e`, Windows `e514c971…27809d`,
+  semua melaporkan `agentgate 0.3.81`; node-ai terverifikasi e2e 200).
 
 ## Fix 2 — Gap context-loss pasca 0.3.78–0.3.81
 
@@ -71,10 +72,12 @@ Implementasi fix #2 dijadwalkan setelah revisi Fix 1 (file yang sama:
   retry/failover ... error_class="other"`; seaglass tidak pernah ter-disable
   (0 event), sehingga kesalahan yang sama berulang setiap turn.
 
-- [ ] **Ops**: hapus `opencode/seaglass-alpha-free` dari `models` di TOML
-  node-ai, node-asterisk, node-5, local-pc + restart. Menunggu konfirmasi
-  jendela restart user; dapat digabung dalam jendela yang sama dengan deploy
-  Fix 1/Fix 2.
+- [x] **Ops**: hapus `opencode/seaglass-alpha-free` dari `models` di TOML
+  node-ai, node-asterisk, node-5, local-pc + restart. **Selesai 2026-12-17**
+  atas konfirmasi user, digabung dalam jendela deploy Fix 1 (satu restart per
+  node). Backup per node: `*.bak-20261217-seaglass-scrub`. Terverifikasi:
+  `seaglass` = 0 di config dan di `/v1/models` semua node; semua service
+  health ok.
 - [ ] **Kode**: menyatu dengan Fix 2 — perlakukan unavailable sebelum cek
   client-gone (minimal disable+cooldown tetap dicatat), klasifikasikan
   "model unavailable" di `transport::classify_message` (saat ini `Other`),
