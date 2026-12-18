@@ -346,7 +346,9 @@ fn derive_auto_session_id(
 ) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    model.hash(&mut h);
+    // Do not include model in auto-session hash: model can change during
+    // failover/reroute, and session continuity must survive model switches.
+    // model.hash(&mut h);
     if let Some(kid) = identity {
         kid.id.hash(&mut h);
         kid.name.hash(&mut h);
@@ -2286,14 +2288,15 @@ mod auto_session_id_tests {
     }
 
     #[test]
-    fn different_opening_or_model_differs() {
+    fn different_opening_differs_but_model_switch_keeps_session() {
         let a = vec![msg(MessageRole::User, "hello")];
         let b = vec![msg(MessageRole::User, "hallo")];
         assert_ne!(
             derive_auto_session_id("aggate", None, &a),
             derive_auto_session_id("aggate", None, &b)
         );
-        assert_ne!(
+        // Model switch must not change session id (continuity across failover/reroute).
+        assert_eq!(
             derive_auto_session_id("aggate", None, &a),
             derive_auto_session_id("opencode/muse-ember-1.1-free", None, &a)
         );

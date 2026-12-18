@@ -455,8 +455,8 @@ canvas#traffic {
                 </div>
                 <div class="traffic-table-wrap">
                     <table id="trafficTable">
-                        <thead><tr><th>Waktu</th><th>Event</th><th>Tujuan</th><th>Model</th><th>Session</th><th>Detail</th></tr></thead>
-                        <tbody id="trafficBody"><tr><td colspan="6" class="small">menunggu event…</td></tr></tbody>
+                        <thead><tr><th>Waktu</th><th>Event</th><th>Tujuan</th><th>Model</th><th>Session</th><th>Est. Token</th><th>Detail</th></tr></thead>
+                        <tbody id="trafficBody"><tr><td colspan="7" class="small">menunggu event…</td></tr></tbody>
                     </table>
                 </div>
             </div>
@@ -656,6 +656,19 @@ function sessionExpired() {
     show('login');
 }
 // Ponytail: outbound traffic table logger (newest-first, cap 100).
+function estimateTokens(ev) {
+    const u = ev.usage || ev.token_usage || null;
+    const total = ev.total_tokens ?? (u && (u.total_tokens ?? u.total)) ?? null;
+    const prompt = ev.prompt_tokens ?? (u && (u.prompt_tokens ?? u.prompt ?? u.input_tokens)) ?? null;
+    const completion = ev.completion_tokens ?? (u && (u.completion_tokens ?? u.completion ?? u.output_tokens)) ?? null;
+    if (total != null) return '~' + total;
+    if (prompt != null || completion != null) return '~' + ((Number(prompt) || 0) + (Number(completion) || 0));
+    const chars = ev.chars ?? ev.input_chars ?? ev.content_length ?? ev.bytes ?? ev.input_bytes ?? null;
+    if (chars != null && !isNaN(Number(chars))) return '~' + Math.max(1, Math.ceil(Number(chars) / 4));
+    const msgs = ev.messages_count ?? ev.message_count ?? null;
+    if (msgs != null) return '~' + (Number(msgs) * 64) + '?';
+    return '-';
+}
 function addTrafficRow(ev) {
     const tbody = document.getElementById('trafficBody');
     const placeholder = tbody.querySelector('tr td[colspan]');
@@ -674,11 +687,13 @@ function addTrafficRow(ev) {
     if (ev.reason) detailParts.push(ev.reason);
     if (ev.inflight != null) detailParts.push('inflight=' + ev.inflight);
     const detail = detailParts.length ? detailParts.join(' · ') : '-';
+    const estTok = estimateTokens(ev);
     tr.innerHTML = '<td>' + escapeHtml(fmtTs()) + '</td>'
         + '<td><span class="badge" style="font-weight:700">' + escapeHtml(event) + '</span></td>'
         + '<td>' + escapeHtml(tujuan) + '</td>'
         + '<td class="small">' + escapeHtml(model) + '</td>'
         + '<td class="small">' + escapeHtml(session) + '</td>'
+        + '<td class="small">' + escapeHtml(String(estTok)) + '</td>'
         + '<td class="small">' + escapeHtml(detail) + '</td>';
     tbody.insertBefore(tr, tbody.firstChild);
     while (tbody.children.length > 100) tbody.removeChild(tbody.lastChild);

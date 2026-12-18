@@ -526,7 +526,7 @@ impl HttpOpenAiCompatibleProvider {
                         _ => FinishReason::Stop,
                     };
                     if !tool_calls.is_empty() {
-                        let calls = tool_calls.values().map(|entry| ToolCall {
+                        let mut calls = tool_calls.values().map(|entry| ToolCall {
                             id: entry.id.clone(),
                             r#type: entry.kind.clone(),
                             function: FunctionCall {
@@ -534,6 +534,11 @@ impl HttpOpenAiCompatibleProvider {
                                 arguments: entry.arguments.clone(),
                             },
                         }).collect::<Vec<_>>();
+                        // Normalize tool name+args before emitting to client (handles
+                        // execute/ExecCommand and code<->cmd/command mismatches).
+                        if let Some(tools) = request.tools.as_deref() {
+                            crate::openai::tools::unalias_tool_calls(&mut calls, tools);
+                        }
                         let _ = tx.try_send(RunEvent::ToolCalls { calls });
                         tool_calls.clear();
                     }

@@ -1608,12 +1608,12 @@ impl ServiceRegistry {
                 }
                 let pinned_line = if pinned.is_empty() { String::new() } else { format!(" Pinned/frequent tools: {}.", pinned.join(", ")) };
                 let exec_note = if has_execute {
-                    " If `execute` is available, call it as execute(code=...) and inside code use search({query:\"...\"}) to discover tools, then call the returned path exactly (e.g. tools[\"vps-mcp\"].run_command({command, node})). Never call ExecCommand."
+                    " If a Code Mode/JS execution tool is available (e.g. `execute`), use its parameter name exactly as defined in its schema (often `code`) and follow its documented pattern (e.g. search() then call the returned tool path). Do not pass JS `code` to a shell-command tool, and do not pass a shell `cmd/command` to a Code Mode tool."
                 } else {
-                    " Never invent tool names like ExecCommand; use only names from the tool list."
+                    " Match each tool's parameter names exactly as defined in its schema (e.g. shell tools may take `cmd` or `command`; Code Mode tools may take `code`). Do not mix parameter names across tools."
                 };
                 let hint = format!(
-                    "{marker} Use tools only by their exact names and JSON schemas from the request. Do not invent tool names.{exec_note}{pinned_line}"
+                    "{marker} Use tools only by their exact names and JSON schemas provided in this request. Do not invent tool names or parameter keys. When unsure, check the tool schema before calling.{exec_note}{pinned_line}"
                 );
                 request.messages.insert(0, crate::types::ChatMessage {
                     role: crate::types::MessageRole::System,
@@ -2276,6 +2276,16 @@ impl ServiceRegistry {
                     .chat(&upstream_model, &request, request.session_id.as_deref())
                     .await
                     .map_err(|e| AppError::Internal(e.to_string()))?;
+                // Normalize tool calls (name + args) for HTTP passthrough responses.
+                // Bridge path normalizes already; HTTP path did not, which leaked
+                // mismatched names/params (e.g. execute/ExecCommand, code vs cmd).
+                if let Some(tools) = request.tools.as_ref() {
+                    for choice in &mut resp.choices {
+                        if let Some(calls) = choice.message.tool_calls.as_mut() {
+                            crate::openai::tools::unalias_tool_calls(calls, tools);
+                        }
+                    }
+                }
                 truncate_parallel_tool_calls(&mut resp, request.parallel_tool_calls);
                 return Ok(resp);
             }
