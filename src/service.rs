@@ -1580,6 +1580,51 @@ impl ServiceRegistry {
         provider_id: &str,
         model: &str,
     ) {
+        // Inject a compact tool-use hint for HTTP-forwarded requests so models
+        // don't invent tool names/schemas (common failure: calling ExecCommand
+        // instead of execute). Only when tools are present and hint not already set.
+        if request.tools.as_ref().is_some_and(|t| !t.is_empty()) {
+            let marker = "[agentgate-tool-hint]";
+            let already = request.messages.iter().any(|m| {
+                matches!(m.role, crate::types::MessageRole::System)
+                    && m.content.as_deref().is_some_and(|c| c.contains(marker))
+            });
+            if !already {
+                // Pin frequently used / priority tool names so model can see them
+                // even when the tool list is large.
+                let tool_names: Vec<String> = request.tools.as_ref()
+                    .map(|ts| ts.iter().map(|t| t.function.name.clone()).collect())
+                    .unwrap_or_default();
+                let has_execute = tool_names.iter().any(|n| n == "execute");
+                let priority = &self.limits.priority_tool_prefixes;
+                let mut pinned: Vec<String> = Vec::new();
+                for n in &tool_names {
+                    let nl = n.to_lowercase();
+                    let is_prio = priority.iter().any(|p| nl.starts_with(&p.to_lowercase()) || nl.contains(&p.to_lowercase()));
+                    if is_prio || n == "execute" || n == "shell" || n == "read" || n == "glob" || n == "grep" {
+                        if !pinned.contains(n) { pinned.push(n.clone()); }
+                    }
+                    if pinned.len() >= 40 { break; }
+                }
+                let pinned_line = if pinned.is_empty() { String::new() } else { format!(" Pinned/frequent tools: {}.", pinned.join(", ")) };
+                let exec_note = if has_execute {
+                    " If `execute` is available, call it as execute(code=...) and inside code use search({query:\"...\"}) to discover tools, then call the returned path exactly (e.g. tools[\"vps-mcp\"].run_command({command, node})). Never call ExecCommand."
+                } else {
+                    " Never invent tool names like ExecCommand; use only names from the tool list."
+                };
+                let hint = format!(
+                    "{marker} Use tools only by their exact names and JSON schemas from the request. Do not invent tool names.{exec_note}{pinned_line}"
+                );
+                request.messages.insert(0, crate::types::ChatMessage {
+                    role: crate::types::MessageRole::System,
+                    content: Some(hint),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+        }
         let mut dropped_messages = 0usize;
         let mut dropped_bytes = 0usize;
         let max_history = self.limits.max_history_messages;
