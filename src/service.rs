@@ -2964,7 +2964,8 @@ impl ServiceRegistry {
                     // Direct single failover to 9router/free-forever (no multi-hop pool retry).
                     model = "opencode/9router/free-forever".to_string();
                     req_for_provider.model = model.clone();
-                    req_for_provider.agentgate_force_fresh_cli_session = true;
+                    // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                    // req_for_provider.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = req_for_provider.session_id.clone() {
                         crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
@@ -2992,7 +2993,8 @@ impl ServiceRegistry {
                     if let Some(sid) = req_for_provider.session_id.clone() {
                         crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
-                    req_for_provider.agentgate_force_fresh_cli_session = true;
+                    // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                    // req_for_provider.agentgate_force_fresh_cli_session = true;
                     tracing::warn!(
                         event = "context.retry_fresh",
                         provider_id = %provider_id,
@@ -3725,7 +3727,8 @@ impl ServiceRegistry {
                             let from = model.clone();
                             model = to;
                             req.model = model.clone();
-                            req.agentgate_force_fresh_cli_session = true;
+                            // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                            // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
                                 crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
@@ -3934,7 +3937,8 @@ impl ServiceRegistry {
                             if let Some(sid) = req.session_id.clone() {
                                 crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
-                            req.agentgate_force_fresh_cli_session = true;
+                            // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                            // req.agentgate_force_fresh_cli_session = true;
                             tracing::warn!(
                                 provider_id = %provider_id,
                                 model = %model,
@@ -3985,7 +3989,8 @@ impl ServiceRegistry {
                             // Direct single failover to 9router/free-forever (no multi-hop pool retry).
                             model = "opencode/9router/free-forever".to_string();
                             req.model = model.clone();
-                            req.agentgate_force_fresh_cli_session = true;
+                            // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                            // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
                                 crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
@@ -4060,7 +4065,8 @@ impl ServiceRegistry {
                                 model = "opencode/9router/free-forever".to_string();
                             }
                             req.model = model.clone();
-                            req.agentgate_force_fresh_cli_session = true;
+                            // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                            // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
                                 crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
@@ -4171,7 +4177,8 @@ impl ServiceRegistry {
                                 ).await.model,
                             };
                             req.model = model.clone();
-                            req.agentgate_force_fresh_cli_session = true;
+                            // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                            // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
                                 crate::provider::clear_cli_session_for_chain(&sid).await;
                             }

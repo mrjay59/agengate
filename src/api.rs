@@ -1145,7 +1145,8 @@ async fn chat_completions(
                             drop(events);
                             let mut req_retry = request_for_retry.clone();
                             req_retry.model = retry_model.clone();
-                            req_retry.agentgate_force_fresh_cli_session = true;
+                            // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
+                            // req_retry.agentgate_force_fresh_cli_session = true;
                             let (new_events, _stn) = registry_clone.stream_run_events(&provider_id, req_retry).await;
                             events = new_events;
                             pipeline = ReasoningPipeline::new(&reasoning_cfg);
