@@ -616,12 +616,22 @@ fn align_tool_arguments(
     // bash/execute-style: align to the KEY THE CLIENT DECLARED. This function
     // runs on the emit path (unalias_tool_calls), so forcing `cmd` here broke
     // clients that registered `command` ("Missing required parameter: command").
+    // Exception: AionUI ExecCommand expects `cmd` (not `command`), so prefer `cmd`
+    // for ExecCommand to prevent agents from looping on wrong param name.
     let is_bash = matches!(
         lower.as_str(),
         "bash" | "execute" | "shell" | "sh" | "terminal" | "exec_command" | "execcommand"
     );
     if is_bash {
-        let canon = if has("command") {
+        let is_execcommand = matches!(lower.as_str(), "exec_command" | "execcommand");
+        let canon = if is_execcommand {
+            // AionUI ExecCommand schema uses `cmd`.
+            if has("cmd") || !has("command") {
+                Some("cmd")
+            } else {
+                Some("command")
+            }
+        } else if has("command") {
             Some("command")
         } else if has("cmd") {
             Some("cmd")
@@ -639,6 +649,18 @@ fn align_tool_arguments(
                     if let Some(v) = obj.remove(&k) {
                         obj.insert(canon.to_string(), v);
                     }
+                }
+            }
+        } else if is_execcommand {
+            // No schema: still normalize common wrong keys to cmd for ExecCommand.
+            let cands = &["command", "command_line", "commandline", "code"];
+            let src_key = cands
+                .iter()
+                .find(|k| obj.contains_key(**k))
+                .map(|k| k.to_string());
+            if let Some(k) = src_key {
+                if let Some(v) = obj.remove(&k) {
+                    obj.insert("cmd".to_string(), v);
                 }
             }
         }
