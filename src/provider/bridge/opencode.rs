@@ -1589,6 +1589,27 @@ impl BridgeSession for OpenCodeSession {
             }
         }
 
+        if !tool_calls.is_empty() {
+            for tc in &mut tool_calls {
+                let lower = tc.function.name.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "exec_command" | "execcommand") {
+                    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
+                        if let Some(obj) = v.as_object_mut() {
+                            if !obj.contains_key("cmd") {
+                                for k in ["command", "command_line", "commandline", "code"] {
+                                    if let Some(val) = obj.remove(k) {
+                                        obj.insert("cmd".to_string(), val);
+                                        break;
+                                    }
+                                }
+                                tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(SessionOutput {
             content: content.trim().to_string(),
             reasoning: if reasoning.trim().is_empty() {
@@ -1733,6 +1754,27 @@ impl BridgeSession for OpenCodeSession {
             return Err(anyhow!(
                 "provider_error: CLI produced no output during continuation"
             ));
+        }
+
+        if !tool_calls.is_empty() {
+            for tc in &mut tool_calls {
+                let lower = tc.function.name.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "exec_command" | "execcommand") {
+                    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
+                        if let Some(obj) = v.as_object_mut() {
+                            if !obj.contains_key("cmd") {
+                                for k in ["command", "command_line", "commandline", "code"] {
+                                    if let Some(val) = obj.remove(k) {
+                                        obj.insert("cmd".to_string(), val);
+                                        break;
+                                    }
+                                }
+                                tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(ContinuationOutput {
