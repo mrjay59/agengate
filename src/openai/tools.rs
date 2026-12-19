@@ -666,6 +666,27 @@ fn align_tool_arguments(
         }
     }
 
+    // Schema-aware command/cmd aliasing (generic). Fixes common mismatch:
+    // e.g. vps-mcp run_command schema expects `command` but model sends `cmd`.
+    // Only remap when schema clearly declares one key and not the other.
+    if let Some(obj) = args.as_object_mut() {
+        if !obj.contains_key("command") && has("command") && !has("cmd") {
+            for k in ["cmd", "command_line", "commandline"] {
+                if let Some(v) = obj.remove(k) {
+                    obj.insert("command".to_string(), v);
+                    break;
+                }
+            }
+        } else if !obj.contains_key("cmd") && has("cmd") && !has("command") {
+            for k in ["command", "command_line", "commandline"] {
+                if let Some(v) = obj.remove(k) {
+                    obj.insert("cmd".to_string(), v);
+                    break;
+                }
+            }
+        }
+    }
+
     // Guard: ExecCommand.cmd must be a shell command string (AionUI schema).
     // If model emits OpenCode Code-Mode JS (tools.*/await/Promise.all/search),
     // replace with an instructive shell echo so client gets a clear signal instead
@@ -681,7 +702,7 @@ fn align_tool_arguments(
                     obj.insert(
                         "cmd".to_string(),
                         serde_json::Value::String(
-                            "echo [AgentGate] INVALID ExecCommand.cmd: received JavaScript/Code-Mode code, but ExecCommand.cmd must be a PLAIN SHELL COMMAND string. Do NOT put await/tools.*/Promise.all/search() inside ExecCommand. If no Code Mode 'execute' tool exists, call the available tools directly as separate tool calls using their JSON schemas (e.g. run_command/upload_file tools), or pass a real shell command to ExecCommand.cmd.".to_string(),
+                            "echo AgentGate INVALID ExecCommand.cmd: got JavaScript Code-Mode text but cmd must be a plain shell command. Do NOT put await or tools. or Promise.all or search inside ExecCommand. Call the target tool directly by schema, or pass a real shell command.".to_string(),
                         ),
                     );
                 }
@@ -1047,6 +1068,69 @@ mod unalias_tests {
         unalias_tool_calls(&mut calls, &[]);
         assert_eq!(calls[0].function.name, "Shell");
         assert_eq!(calls[1].function.name, "read");
+    }
+
+    #[test]
+    fn remaps_cmd_to_command_when_schema_expects_command() {
+        let tools = vec![ToolDefinition {
+            r#type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "run_command".to_string(),
+                description: None,
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "node": {"type": "string"},
+                        "timeout": {"type": "integer"}
+                    },
+                    "required": ["command", "node"]
+                })),
+            },
+        }];
+        let mut calls = vec![ToolCall {
+            id: "c1".to_string(),
+            r#type: "function".to_string(),
+            function: crate::reasoning::event::FunctionCall {
+                name: "run_command".to_string(),
+                arguments: r#"{"cmd":"ls -la","node":"node-ai","timeout":30}"#.to_string(),
+            },
+        }];
+        unalias_tool_calls(&mut calls, &tools);
+        let v: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(v.get("command").and_then(|x| x.as_str()), Some("ls -la"));
+        assert!(v.get("cmd").is_none());
+        assert_eq!(v.get("node").and_then(|x| x.as_str()), Some("node-ai"));
+    }
+
+    #[test]
+    fn remaps_command_to_cmd_for_execcommand_schema() {
+        let tools = vec![ToolDefinition {
+            r#type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "ExecCommand".to_string(),
+                description: None,
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"}
+                    },
+                    "required": ["cmd"]
+                })),
+            },
+        }];
+        let mut calls = vec![ToolCall {
+            id: "c1".to_string(),
+            r#type: "function".to_string(),
+            function: crate::reasoning::event::FunctionCall {
+                name: "ExecCommand".to_string(),
+                arguments: r#"{"command":"echo hi"}"#.to_string(),
+            },
+        }];
+        unalias_tool_calls(&mut calls, &tools);
+        let v: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(v.get("cmd").and_then(|x| x.as_str()), Some("echo hi"));
+        assert!(v.get("command").is_none());
     }
 }
 
