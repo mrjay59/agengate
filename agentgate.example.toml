@@ -106,6 +106,9 @@ mode = "standalone"
 # join_token = ""
 # node_auth_token = ""
 # allow_binary_update = true  # master-push binary updates; default: only when a cluster token is set
+# version_dir = "/project-ai/agentgate/versi-update" # Portal update menu: drop `<version>.md` (+ binaries `<version>` linux / `<version>.exe` windows) here, pick the version in the portal, click update-all. A .md alone lists the version but cannot be pushed.
+# release_dir = "/project-ai/agentgate/versi-update" # Optional override for where update-all / GET /admin/releases/:version reads binaries (default: version_dir)
+
 # [cluster.master]  (master mode; proven router-only master uses can_execute = false)
 # can_execute = false
 # self_node_id = "my-master"

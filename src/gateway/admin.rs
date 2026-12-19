@@ -551,6 +551,76 @@ async fn probe_http_provider(provider: &GatewayProvider) -> Result<(reqwest::Sta
     Ok((response.status(), started.elapsed()))
 }
 
+// ---- release artifacts ----------------------------------------------------
+
+/// Serve a release binary from `[cluster] release_dir` (default: same as version_dir).
+/// URL: `GET /admin/releases/:version` — returns the platform-specific binary
+/// (`<version>.exe` on Windows, `<version>` on Linux) with `Content-Disposition`
+/// attachment and sha256 in a header. 404 when version_dir/release_dir unset
+/// or artifact missing.
+pub async fn release_artifact(
+    State(registry): State<Arc<crate::service::ServiceRegistry>>,
+    headers: HeaderMap,
+    Path(version): Path<String>,
+) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return response;
+    }
+    let cfg = registry.config.read().await.clone();
+    let dir = cfg
+        .cluster
+        .release_dir
+        .or_else(|| cfg.cluster.version_dir.clone())
+        .unwrap_or_default();
+    if dir.trim().is_empty() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "no_releases",
+            "no release directory configured ([cluster] release_dir/version_dir)",
+        );
+    }
+    let version = version.trim();
+    if version.is_empty()
+        || version.starts_with('.')
+        || version.contains("..")
+        || !version.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_version", "version must be alphanumeric with . - _ only");
+    }
+    let exe_name = format!("{version}{}", if cfg!(windows) { ".exe" } else { "" });
+    let artifact = std::path::Path::new(&dir).join(&exe_name);
+    let meta = match std::fs::metadata(&artifact) {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return error_response(StatusCode::NOT_FOUND, "not_found", &format!("release artifact not found: {}", artifact.display()));
+        }
+    };
+    let bytes = match std::fs::read(&artifact) {
+        Ok(b) => b,
+        Err(e) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read_error", &e.to_string());
+        }
+    };
+    let sha = crate::cluster::sha256_hex(&bytes);
+    let filename = exe_name;
+    let disposition = format!("attachment; filename=\"{}\"", filename);
+    let mut resp = match Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Disposition", disposition)
+        .header("Content-Length", bytes.len().to_string())
+        .header("X-Release-Version", &*version)
+        .header("X-Release-SHA256", &*sha)
+        .body(axum::body::Body::from(bytes))
+    {
+        Ok(r) => r,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "build_error", &e.to_string()),
+    };
+    // Audit log (no bytes logged)
+    tracing::info!(event = "admin.release.download", version = version, size_bytes = meta.len().to_string(), "release artifact served");
+    resp
+}
+
 // ---- models / combos -----------------------------------------------------
 
 pub async fn list_models(headers: HeaderMap) -> Response {

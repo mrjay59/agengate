@@ -90,6 +90,10 @@ pub fn api() -> Router<Arc<ServiceRegistry>> {
         // T2: Internal runtime context endpoint.
         .route("/internal/runtime/context", get(runtime_context_handler))
         .route("/admin/status", get(admin_api::gateway_status))
+        .route("/admin/versions", get(crate::admin::list_versions))
+        .route("/internal/node-versions", get(crate::admin::list_versions))
+        .route("/internal/node-releases/:version", get(crate::gateway::admin::release_artifact))
+        .route("/admin/releases/:version", get(admin_api::release_artifact))
         // FIX-KEYSTORE / FIX-QUOTA-ACCOUNTING: key lifecycle + usage/quota.
         // Owned by Quota & Key Store; kept in its own block to avoid clashing
         // with the provider/model/proxy routes above.
@@ -1730,7 +1734,26 @@ async fn emit_event(
                 }
                 let index = emitted_index;
                 emitted_index += 1;
-                let args = call.function.arguments.as_str();
+                let mut args_owned = call.function.arguments.clone();
+                // Normalize ExecCommand arg keys for AionUI client (expects `cmd`).
+                // This is a catch-all guard for all provider paths (bridge/HTTP).
+                let emitted_lower = emitted_name.trim().to_ascii_lowercase();
+                if matches!(emitted_lower.as_str(), "exec_command" | "execcommand") {
+                    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&args_owned) {
+                        if let Some(obj) = v.as_object_mut() {
+                            if !obj.contains_key("cmd") {
+                                for k in ["command", "command_line", "commandline", "code"] {
+                                    if let Some(val) = obj.remove(k) {
+                                        obj.insert("cmd".to_string(), val);
+                                        break;
+                                    }
+                                }
+                                args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
+                            }
+                        }
+                    }
+                }
+                let args = args_owned.as_str();
                 warn_windows_path_on_non_windows_gateway(&emitted_name, args);
                 send_delta(tx, ctx, serde_json::json!({
                     "tool_calls": [{
@@ -2654,11 +2677,99 @@ fn pick_artifact<'a>(
         .map(|(_, v)| v)
 }
 
+/// A version may only ever name a direct child of the release dir: same
+/// charset rule as `GET /admin/releases/:version`, plus no dot segments.
+fn valid_release_version(v: &str) -> bool {
+    !v.is_empty()
+        && !v.starts_with('.')
+        && !v.contains("..")
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
+/// Load update artifacts from disk. Searches `[cluster] release_dir` then
+/// `[cluster] version_dir` (versi-update dir) for each artifact so a `.md`
+/// marker in versi-update works even when binaries live in release_dir (or
+/// alongside). Same `<version>` / `<version>.exe` naming as
+/// `GET /admin/releases/:version`. A bare `<version>.md` descriptor alone is
+/// NOT updatable (no binary to push).
+fn load_disk_artifacts(
+    cfg: &crate::config::Config,
+    version: &str,
+) -> Result<std::collections::HashMap<String, String>, AppError> {
+    if !valid_release_version(version) {
+        return Err(AppError::BadRequest(format!("invalid version: {version}")));
+    }
+    let mut dirs: Vec<String> = Vec::new();
+    for cand in [&cfg.cluster.version_dir, &cfg.cluster.release_dir] {
+        if let Some(d) = cand {
+            let t = d.trim();
+            if !t.is_empty() && !dirs.iter().any(|x| x == t) {
+                dirs.push(t.to_string());
+            }
+        }
+    }
+    // Default dir for node-ai versi-update workflow when not configured.
+    if dirs.is_empty() {
+        for d in ["/project-ai/agentgate/versi-update", "/opt/agentgate/versi-update"] {
+            if std::path::Path::new(d).is_dir() {
+                dirs.push(d.to_string());
+                break;
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return Err(AppError::BadRequest(
+            "no artifacts uploaded and no [cluster] release_dir/version_dir configured on the master".to_string(),
+        ));
+    }
+    use base64::Engine as _;
+    let mut artifacts: std::collections::HashMap<String, String> = Default::default();
+    for (key, filename) in [("linux_x86_64", version.to_string()), ("windows_x64", format!("{version}.exe"))] {
+        for dir in &dirs {
+            let path = std::path::Path::new(dir).join(&filename);
+            if path.is_file() {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| AppError::ProviderError(format!("read release artifact {}: {e}", path.display())))?;
+                if !bytes.is_empty() {
+                    let sha = crate::cluster::sha256_hex(&bytes);
+                    info!(event = "cluster.update_all.disk_artifact", version = %version, artifact = %filename, dir = %dir, size_bytes = bytes.len(), sha256 = %sha, "loaded release artifact from disk for update-all");
+                    artifacts.insert(key.to_string(), base64::engine::general_purpose::STANDARD.encode(bytes));
+                    break;
+                }
+            }
+        }
+    }
+    if artifacts.is_empty() {
+        return Err(AppError::BadRequest(format!(
+            "no binary for version {version} in {} (expected files `{version}` and/or `{version}.exe`; a .md descriptor alone cannot be pushed) — add the binary there or upload it in the portal",
+            dirs.join(", ")
+        )));
+    }
+    Ok(artifacts)
+}
+
+#[cfg(test)]
+mod release_version_tests {
+    use super::valid_release_version;
+    #[test]
+    fn plain_versions_pass_and_traversal_fails() {
+        assert!(valid_release_version("0.3.82"));
+        assert!(!valid_release_version(""));
+        assert!(!valid_release_version(".."));
+        assert!(!valid_release_version("../0.3.82"));
+        assert!(!valid_release_version("0.3.82/exe"));
+        assert!(!valid_release_version(".hidden"));
+    }
+}
+
 /// Master-side orchestration for "update all nodes" (§7).
 ///
 /// Accepts both wire formats:
 ///   * JSON `{version, artifacts:{platform: base64}}` (portal one-click
-///     update: per-platform artifact so Windows gets the .exe)
+///     update: per-platform artifact so Windows gets the .exe). `artifacts`
+///     may be omitted/empty: the master then loads `<version>` /
+///     `<version>.exe` from `[cluster] release_dir`/`version_dir` on disk
+///     (the portal "versi-update" flow — drop files, pick version, click).
 ///   * raw binary body + `x-update-version`/`x-update-sha256` headers
 ///     (scripted pushes, one binary for every node)
 ///
@@ -2690,9 +2801,11 @@ async fn cluster_master_update_all(
         if version.is_empty() {
             return Err(AppError::BadRequest("missing version".to_string()));
         }
-        let artifacts = req.artifacts.unwrap_or_default();
+        let mut artifacts = req.artifacts.unwrap_or_default();
         if artifacts.is_empty() {
-            return Err(AppError::BadRequest("artifacts map is empty".to_string()));
+            // One-click path: no browser upload, master loads `<version>` /
+            // `<version>.exe` from release_dir/version_dir on disk.
+            artifacts = load_disk_artifacts(&cfg, &version)?;
         }
         (version, artifacts, None)
     } else {

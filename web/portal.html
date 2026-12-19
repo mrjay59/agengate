@@ -578,7 +578,10 @@ canvas#traffic {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px">
                 <h2>one-click update</h2>
                 <div class="row" style="gap:8px">
-                    <input id="updVersion" type="text" placeholder="0.3.73" value="0.3.73">
+                    <select id="updVersionSelect" onchange="document.getElementById('updVersion').value = this.value">
+                        <option value="">-- pilih versi --</option>
+                    </select>
+                    <input id="updVersion" type="hidden">
                     <button class="primary" id="btnUpdateAll">update semua node</button>
                     <button class="danger" id="btnUpdateCancel" style="display:none">batal</button>
                 </div>
@@ -587,7 +590,7 @@ canvas#traffic {
                 <label class="small">binary linux: <input id="updArtLinux" type="file"></label>
                 <label class="small">binary windows (.exe): <input id="updArtWindows" type="file"></label>
             </div>
-            <div class="small" style="margin-bottom:12px">Kedua binary di-encode base64 di browser dan dikirim ke master. Node dengan platform tanpa artifact akan dilaporkan gagal (tidak ada push untuk platform itu).</div>
+            <div class="small" style="margin-bottom:12px">Pilih versi dari direktori <code>versi-update</code> di master lalu klik <strong>update semua node</strong> — binary (<code>&lt;versi&gt;</code> linux, <code>&lt;versi&gt;.exe</code> windows) dimuat master dari disk. File binary di sini hanya opsional sebagai override (di-encode base64 dari browser). Node dengan platform tanpa artifact akan dilaporkan gagal (tidak ada push untuk platform itu).</div>
             <div id="updErr" class="err"></div>
             <div id="winBanner" class="banner dev" style="background:#3a1f00;border-color:#b45309;color:#fdba74;display:none">
                 <span class="dot" style="background:#f59e0b"></span><strong>Windows:</strong> binary di-stage sebagai <code>.new</code> dan perlu swap manual/launcher sebelum versi baru terdeteksi.
@@ -817,7 +820,7 @@ document.getElementById('nav').onclick = e => {
         else if (pageId === 'traffic') { /* Handled by show() */ }
         else if (pageId === 'keys') { loadKeys(); }
         else if (pageId === 'providers') { loadProviders(); }
-        else if (pageId === 'update') { loadUpdateNodes(); }
+        else if (pageId === 'update') { loadVersions(); loadUpdateNodes(); }
     }
 };
 
@@ -1535,6 +1538,30 @@ async function loadUpdateNodes() {
         showErr('updErr', 'gagal memuat node: ' + e.message);
     }
 }
+async function loadVersions() {
+    try {
+        const r = await api('/admin/versions');
+        const sel = document.getElementById('updVersionSelect');
+        sel.innerHTML = '<option value="">-- pilih versi --</option>';
+        const list = r.versions || [];
+        const details = {};
+        (r.details || []).forEach(d => { details[d.version] = d; });
+        if (!list.length) {
+            sel.innerHTML = '<option value="">-- tidak ada versi (versi-update kosong) --</option>';
+            return;
+        }
+        list.forEach(v => {
+            const d = details[v];
+            const o = document.createElement('option');
+            o.value = v;
+            // .md-only marker: listed, but master has no binary to push yet.
+            o.textContent = (d && !d.has_linux && !d.has_windows) ? v + ' — binary belum ada di server' : v;
+            sel.appendChild(o);
+        });
+    } catch (e) {
+        // Silent: version listing may be disabled (401/404) or dir missing
+    }
+}
 function renderUpdateNodes(list) {
     const el = document.getElementById('updNodes');
     el.innerHTML = '';
@@ -1598,11 +1625,13 @@ document.getElementById('btnUpdateAll').onclick = async () => {
     if (!v) { showErr('updErr', 'masukkan versi target'); return; }
     document.getElementById('updErr').textContent = '';
     try {
-        toast('membaca artifact…', false);
         const artifacts = await collectArtifacts();
-        if (!Object.keys(artifacts).length) { showErr('updErr', 'pilih minimal satu binary (linux dan/atau windows)'); return; }
+        if (Object.keys(artifacts).length) toast('membaca artifact…', false);
         document.getElementById('btnUpdateAll').disabled = true;
-        await api('/internal/cluster/update-all', { method: 'POST', body: JSON.stringify({ version: v, artifacts }) });
+        // No uploaded files: master loads <version>/<version>.exe from its
+        // versi-update/release dir on disk (one-click flow).
+        const payload = Object.keys(artifacts).length ? { version: v, artifacts } : { version: v };
+        await api('/internal/cluster/update-all', { method: 'POST', body: JSON.stringify(payload) });
         document.getElementById('btnUpdateAll').style.display = 'none';
         document.getElementById('btnUpdateCancel').style.display = 'inline-block';
         toast('update dimulai', false);

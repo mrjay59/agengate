@@ -900,6 +900,16 @@ pub struct ClusterConfig {
     /// denies. `Some(true)` explicitly opts in.
     #[serde(default)]
     pub allow_binary_update: Option<bool>,
+    /// Directory containing version descriptor files for the portal update menu.
+    /// Each file named `<version>` (e.g. `0.3.80.md`) represents an available
+    /// version. `None` disables version listing. Set to e.g.
+    /// `/project-ai/agentgate/versi-update` on node-ai. Binaries for one-click
+    /// update-all live here too (`<version>` linux, `<version>.exe` windows;
+    /// see `release_dir`), a bare `.md` marker is list-only.
+    #[serde(default)]
+    pub version_dir: Option<String>,
+    #[serde(default)]
+    pub release_dir: Option<String>,
     #[serde(default)]
     pub master: MasterConfig,
 }
@@ -922,6 +932,8 @@ impl Default for ClusterConfig {
             tailscale_only: false,
             max_active_sessions: default_node_max_active_sessions(),
             allow_binary_update: None,
+            version_dir: None,
+            release_dir: None,
             master: MasterConfig::default(),
         }
     }
