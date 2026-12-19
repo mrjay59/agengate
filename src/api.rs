@@ -1748,8 +1748,22 @@ async fn emit_event(
                                         break;
                                     }
                                 }
-                                args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                             }
+                            // Guard: model sometimes emits OpenCode Code-Mode JS inside ExecCommand.cmd.
+                            // ExecCommand.cmd must be a shell command string (AionUI schema). Executing JS
+                            // in shell fails noisily; replace with an instructive command so model can retry.
+                            if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
+                                let s = cmd_val;
+                                let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
+                                    || s.contains("Promise.all(")
+                                    || (s.contains("await ") && s.contains("search("));
+                                if looks_js {
+                                    obj.insert("cmd".to_string(), serde_json::Value::String(
+                                        "echo [AgentGate] INVALID ExecCommand.cmd: received JavaScript/Code-Mode code, but ExecCommand.cmd must be a PLAIN SHELL COMMAND string. Do NOT put await/tools.*/Promise.all/search() inside ExecCommand. If no Code Mode 'execute' tool exists, call the available tools directly as separate tool calls using their JSON schemas (e.g. run_command/upload_file tools), or pass a real shell command to ExecCommand.cmd.".to_string()
+                                    ));
+                                }
+                            }
+                            args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                         }
                     }
                 }

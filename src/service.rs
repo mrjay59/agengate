@@ -1608,9 +1608,9 @@ impl ServiceRegistry {
                 }
                 let pinned_line = if pinned.is_empty() { String::new() } else { format!(" Pinned/frequent tools: {}.", pinned.join(", ")) };
                 let exec_note = if has_execute {
-                    " If a Code Mode/JS execution tool is available (e.g. `execute`), use its parameter name exactly as defined in its schema (often `code`) and follow its documented pattern (e.g. search() then call the returned tool path). Do not pass JS `code` to a shell-command tool, and do not pass a shell `cmd/command` to a Code Mode tool."
+                    " If a Code Mode/JS execution tool is available (e.g. `execute`), use its parameter name exactly as defined in its schema (often `code`) and follow its documented pattern (e.g. search() then call the returned tool path). Do not pass JS `code` to a shell-command tool, and do not pass a shell `cmd/command` to a Code Mode tool. ExecCommand.cmd is a shell command string only (never JS)."
                 } else {
-                    " Match each tool's parameter names exactly as defined in its schema. ExecCommand (AionUI shell tool) takes `cmd` containing a shell command string — do NOT put JavaScript/Code-Mode code (await, tools.*, search(), Promise.*) into `cmd`. If a JS Code Mode tool is not available in this request, use only the listed tools directly with their schemas."
+                    " Match each tool's parameter names exactly as defined in its schema. ExecCommand (AionUI shell tool) takes `cmd` containing a SHELL COMMAND STRING only — NEVER put JavaScript/Code-Mode code into `cmd` (forbidden patterns: await, tools.*, Promise.all(, search(, const/let ... await). If no Code Mode `execute` tool exists in this request, call available tools DIRECTLY as separate tool calls using their own schemas (e.g. call vps run_command/upload_file tool directly with its JSON args), or use ExecCommand.cmd with a plain shell command."
                 };
                 let hint = format!(
                     "{marker} Use tools only by their exact names and JSON schemas provided in this request. Do not invent tool names or parameter keys. When unsure, check the tool schema before calling.{exec_note}{pinned_line}"

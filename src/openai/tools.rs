@@ -666,6 +666,29 @@ fn align_tool_arguments(
         }
     }
 
+    // Guard: ExecCommand.cmd must be a shell command string (AionUI schema).
+    // If model emits OpenCode Code-Mode JS (tools.*/await/Promise.all/search),
+    // replace with an instructive shell echo so client gets a clear signal instead
+    // of a shell syntax error; model can then retry with correct tool/schema.
+    if matches!(lower.as_str(), "exec_command" | "execcommand") {
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
+                let s = cmd_val;
+                let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
+                    || s.contains("Promise.all(")
+                    || (s.contains("await ") && s.contains("search("));
+                if looks_js {
+                    obj.insert(
+                        "cmd".to_string(),
+                        serde_json::Value::String(
+                            "echo [AgentGate] INVALID ExecCommand.cmd: received JavaScript/Code-Mode code, but ExecCommand.cmd must be a PLAIN SHELL COMMAND string. Do NOT put await/tools.*/Promise.all/search() inside ExecCommand. If no Code Mode 'execute' tool exists, call the available tools directly as separate tool calls using their JSON schemas (e.g. run_command/upload_file tools), or pass a real shell command to ExecCommand.cmd.".to_string(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     serde_json::to_string(&args).unwrap_or(arguments.to_string())
 }
 
