@@ -1610,7 +1610,7 @@ impl ServiceRegistry {
                 let exec_note = if has_execute {
                     " If a Code Mode/JS execution tool is available (e.g. `execute`), use its parameter name exactly as defined in its schema (often `code`) and follow its documented pattern (e.g. search() then call the returned tool path). Do not pass JS `code` to a shell-command tool, and do not pass a shell `cmd/command` to a Code Mode tool."
                 } else {
-                    " Match each tool's parameter names exactly as defined in its schema (e.g. shell tools may take `cmd` or `command`; Code Mode tools may take `code`). Do not mix parameter names across tools."
+                    " Match each tool's parameter names exactly as defined in its schema. ExecCommand (AionUI shell tool) takes `cmd` containing a shell command string — do NOT put JavaScript/Code-Mode code (await, tools.*, search(), Promise.*) into `cmd`. If a JS Code Mode tool is not available in this request, use only the listed tools directly with their schemas."
                 };
                 let hint = format!(
                     "{marker} Use tools only by their exact names and JSON schemas provided in this request. Do not invent tool names or parameter keys. When unsure, check the tool schema before calling.{exec_note}{pinned_line}"
