@@ -1,4 +1,4 @@
-﻿use serde_json::Value as JsonValue;
+use serde_json::Value as JsonValue;
 use crate::config::ReasoningConfig;
 use crate::error::AppError;
 use crate::gateway::admin as admin_api;
@@ -1759,7 +1759,7 @@ async fn emit_event(
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
                                     obj.insert("cmd".to_string(), serde_json::Value::String(
-                                        "echo AgentGate INVALID ExecCommand.cmd: got JavaScript Code-Mode text but cmd must be a plain shell command. Do NOT put await or tools. or Promise.all or search inside ExecCommand. Call the target tool directly by schema, or pass a real shell command.".to_string()
+                                        "echo AgentGate_INVALID_ExecCommand.cmd_got_JavaScript_CodeMode_text_but_cmd_must_be_plain_shell_command_Do_NOT_put_await_or_tools_or_Promise.all_or_search_inside_ExecCommand_Call_target_tool_directly_by_schema_or_use_real_shell_command".to_string()
                                     ));
                                 }
                             }

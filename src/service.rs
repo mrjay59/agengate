@@ -2390,7 +2390,8 @@ impl ServiceRegistry {
             let original_disabled = self.is_model_quota_disabled(&provider_id, &request.model).await;
             if routed != request.model && quota_failover_allowed(&request) {
                 if let Some(sid) = request.session_id.clone() {
-                    crate::provider::clear_cli_session_for_chain(&sid).await;
+                    // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                    // crate::provider::clear_cli_session_for_chain(&sid).await;
                 }
                 // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
@@ -2432,7 +2433,8 @@ impl ServiceRegistry {
                     // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = request.session_id.clone() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                        // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                        // crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
                     continue;
                 }
@@ -2445,7 +2447,8 @@ impl ServiceRegistry {
                     // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = request.session_id.clone() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                        // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                        // crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
                     tracing::warn!(
                         event = "context.retry_shrunk",
@@ -2855,7 +2858,8 @@ impl ServiceRegistry {
                 if routed != request.model && quota_failover_allowed(&request) {
                     let sid = request.session_id.clone().unwrap_or_default();
                     if !sid.is_empty() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                        // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                        // crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
                     // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
@@ -3022,7 +3026,8 @@ impl ServiceRegistry {
                     // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                     // req_for_provider.agentgate_force_fresh_cli_session = true;
                     if let Some(sid) = req_for_provider.session_id.clone() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                        // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                        // crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
                     tracing::warn!(
                         provider_id = %provider_id,
@@ -3046,7 +3051,8 @@ impl ServiceRegistry {
                 if context_retries < 1 {
                     context_retries += 1;
                     if let Some(sid) = req_for_provider.session_id.clone() {
-                        crate::provider::clear_cli_session_for_chain(&sid).await;
+                        // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                        // crate::provider::clear_cli_session_for_chain(&sid).await;
                     }
                     // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                     // req_for_provider.agentgate_force_fresh_cli_session = true;
@@ -3464,7 +3470,8 @@ impl ServiceRegistry {
                 .await;
             if routed != request.model {
                 if let Some(sid) = request.session_id.clone() {
-                    crate::provider::clear_cli_session_for_chain(&sid).await;
+                    // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                    // crate::provider::clear_cli_session_for_chain(&sid).await;
                 }
                 // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
@@ -3785,7 +3792,8 @@ impl ServiceRegistry {
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
-                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                                // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                                // crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
                             tracing::info!(event="quota.model.reroute", provider_id=%provider_id, from_model=%from, to_model=%model, reason=%reason, "Rerouted model");
                         } else {
@@ -3990,7 +3998,8 @@ impl ServiceRegistry {
                         if is_context_exceeded_error(&err_str) && context_retries < 1 {
                             context_retries += 1;
                             if let Some(sid) = req.session_id.clone() {
-                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                                // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                                // crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;
@@ -4047,7 +4056,8 @@ impl ServiceRegistry {
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
-                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                                // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                                // crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
                             tracing::warn!(
                                 provider_id = %provider_id,
@@ -4123,7 +4133,8 @@ impl ServiceRegistry {
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
-                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                                // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                                // crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
                             tracing::warn!(
                                 provider_id = %provider_id,
@@ -4235,7 +4246,8 @@ impl ServiceRegistry {
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;
                             if let Some(sid) = req.session_id.clone() {
-                                crate::provider::clear_cli_session_for_chain(&sid).await;
+                                // ponytail: clear_cli_session_for_chain disabled for session continuity. Add when opencode run supports full resume of partial CLI context.
+                                // crate::provider::clear_cli_session_for_chain(&sid).await;
                             }
                             tracing::warn!(
                                 provider_id = %provider_id,
