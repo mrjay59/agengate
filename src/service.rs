@@ -314,24 +314,124 @@ fn window_http_messages(
     if tail.len() <= max_history {
         return msgs.to_vec();
     }
-    let mut start = tail.len().saturating_sub(max_history);
-    while start > 0 && matches!(tail[start].role, MessageRole::Tool) {
-        start -= 1;
+
+    // Start from the end and keep up to max_history messages.
+    let mut keep = vec![false; tail.len()];
+    let mut kept = 0usize;
+    let mut i: isize = tail.len() as isize - 1;
+    while i >= 0 && kept < max_history {
+        let idx = i as usize;
+        keep[idx] = true;
+        kept += 1;
+        i -= 1;
     }
+
+    // Repair pairs so we don't orphan tool results / tool_calls.
+    for _ in 0..4 {
+        let mut changed = false;
+        for idx in 0..tail.len() {
+            if !keep[idx] { continue; }
+            match tail[idx].role {
+                MessageRole::Tool => {
+                    // Keep the assistant message that issued this tool_call.
+                    if let Some(tid) = tail[idx].tool_call_id.as_deref() {
+                        let mut found = false;
+                        for j in (0..idx).rev() {
+                            if matches!(tail[j].role, MessageRole::Assistant)
+                                && tail[j].tool_calls.as_ref().is_some_and(|tcs| tcs.iter().any(|tc| tc.id == tid))
+                            {
+                                if !keep[j] { keep[j] = true; changed = true; }
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            for j in (0..idx).rev() {
+                                if matches!(tail[j].role, MessageRole::Assistant) {
+                                    if !keep[j] { keep[j] = true; changed = true; }
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for j in (0..idx).rev() {
+                            if matches!(tail[j].role, MessageRole::Assistant) {
+                                if !keep[j] { keep[j] = true; changed = true; }
+                                break;
+                            }
+                        }
+                    }
+                }
+                MessageRole::Assistant => {
+                    // Keep tool results for kept assistant tool_calls.
+                    if let Some(tcs) = tail[idx].tool_calls.as_ref() {
+                        for tc in tcs {
+                            for j in (idx + 1)..tail.len() {
+                                if matches!(tail[j].role, MessageRole::Tool)
+                                    && tail[j].tool_call_id.as_deref() == Some(tc.id.as_str())
+                                    && !keep[j]
+                                {
+                                    keep[j] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed { break; }
+    }
+
+    // Prefer keeping the latest genuine user instruction if it is just outside the window.
+    let first_kept = keep.iter().position(|v| *v).unwrap_or(tail.len());
     let extend_cap = max_history.saturating_mul(2).max(max_history + 8);
-    if let Some(rel) = tail[..start]
-        .iter()
-        .rposition(|m| {
-            matches!(m.role, MessageRole::User)
-                && crate::provider::is_genuine_user_instruction(m.content.as_deref())
-        })
-    {
-        if start - rel <= extend_cap {
-            start = rel;
+    if let Some(rel) = tail[..first_kept].iter().rposition(|m| {
+        matches!(m.role, MessageRole::User)
+            && crate::provider::is_genuine_user_instruction(m.content.as_deref())
+    }) {
+        if first_kept - rel <= extend_cap {
+            for k in rel..first_kept { keep[k] = true; }
+            // Repair again for any newly included tool/assistant boundaries.
+            for _ in 0..2 {
+                let mut changed = false;
+                for idx in rel..tail.len() {
+                    if !keep[idx] { continue; }
+                    if matches!(tail[idx].role, MessageRole::Tool) {
+                        if let Some(tid) = tail[idx].tool_call_id.as_deref() {
+                            for j in (0..idx).rev() {
+                                if matches!(tail[j].role, MessageRole::Assistant)
+                                    && tail[j].tool_calls.as_ref().is_some_and(|tcs| tcs.iter().any(|tc| tc.id == tid))
+                                    && !keep[j]
+                                {
+                                    keep[j] = true; changed = true; break;
+                                }
+                            }
+                        }
+                    }
+                    if matches!(tail[idx].role, MessageRole::Assistant) {
+                        if let Some(tcs) = tail[idx].tool_calls.as_ref() {
+                            for tc in tcs {
+                                for j in (idx + 1)..tail.len() {
+                                    if matches!(tail[j].role, MessageRole::Tool)
+                                        && tail[j].tool_call_id.as_deref() == Some(tc.id.as_str())
+                                        && !keep[j]
+                                    {
+                                        keep[j] = true; changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed { break; }
+            }
         }
     }
+
     let mut out: Vec<crate::types::ChatMessage> = msgs[..head_len].to_vec();
-    out.extend(tail[start..].iter().cloned());
+    out.extend(tail.iter().enumerate().filter_map(|(idx, m)| if keep[idx] { Some(m.clone()) } else { None }));
     out
 }
 
@@ -1608,9 +1708,9 @@ impl ServiceRegistry {
                 }
                 let pinned_line = if pinned.is_empty() { String::new() } else { format!(" Pinned/frequent tools: {}.", pinned.join(", ")) };
                 let exec_note = if has_execute {
-                    " If a Code Mode/JS execution tool is available (e.g. `execute`), use its parameter name exactly as defined in its schema (often `code`) and follow its documented pattern (e.g. search() then call the returned tool path). Do not pass JS `code` to a shell-command tool, and do not pass a shell `cmd/command` to a Code Mode tool. ONLY the AionUI shell tool `ExecCommand` uses `cmd`; other tools use their own schema parameter names (for example vps-mcp `run_command` uses `command`, not `cmd`)."
+                    " If a Code Mode/JS execution tool is available (e.g. `execute`), use its parameter name exactly as defined in its schema (often `code`) and follow its documented pattern (e.g. search() then call the returned tool path). Do not pass JS `code` to a shell-command tool, and do not pass a shell `cmd/command` to a Code Mode tool. ONLY the AionUI shell tool `ExecCommand` uses `cmd`; all other tools must use their own schema parameter names."
                 } else {
-                    " Match each tool's parameter names exactly as defined in its schema. ONLY the AionUI shell tool `ExecCommand` uses `cmd` (a PLAIN SHELL COMMAND STRING) — NEVER put JavaScript/Code-Mode code into `cmd` (forbidden: await, tools.*, Promise.all, search, JS code). Other tools use their own schema parameter names (for example vps-mcp `run_command` requires `command`, not `cmd`; `upload_file` requires `local_path`/`remote_path`/`node`). If no Code Mode `execute` tool exists in this request, call available tools DIRECTLY as separate tool calls using their JSON schemas, or use ExecCommand.cmd with a real shell command."
+                    " Match each tool's parameter names exactly as defined in its schema. ONLY the AionUI shell tool `ExecCommand` uses `cmd` (a PLAIN SHELL COMMAND STRING) — NEVER put JavaScript/Code-Mode code into `cmd` (forbidden: await, tools.*, Promise.all, search, JS code). All other tools must use their own schema parameter names exactly as declared. If no Code Mode `execute` tool exists in this request, call the available tools directly as separate tool calls using their JSON schemas, or use ExecCommand.cmd with a real shell command only when shell execution is actually needed."
                 };
                 let hint = format!(
                     "{marker} Use tools only by their exact names and JSON schemas provided in this request. Do not invent tool names or parameter keys. When unsure, check the tool schema before calling.{exec_note}{pinned_line}"
@@ -1625,6 +1725,37 @@ impl ServiceRegistry {
                 });
             }
         }
+        // Checkpoint: keep latest user intent visible even when token saver trims history.
+        let checkpoint_marker = "[agentgate-context-checkpoint]";
+        let already_checkpoint = request.messages.iter().any(|m| {
+            matches!(m.role, crate::types::MessageRole::System)
+                && m.content.as_deref().is_some_and(|c| c.contains(checkpoint_marker))
+        });
+        if !already_checkpoint {
+            let last_user = request.messages.iter().rev().find_map(|m| {
+                if !matches!(m.role, crate::types::MessageRole::User) { return None; }
+                let c = m.content.as_deref()?.trim();
+                if c.is_empty() || c.contains("[agentgate-context-checkpoint]") { return None; }
+                Some(c)
+            });
+            if let Some(user_text) = last_user {
+                let mut snippet = user_text.chars().take(1200).collect::<String>();
+                if user_text.chars().count() > 1200 { snippet.push_str(" ...[truncated]"); }
+                let sid = request.session_id.as_deref().unwrap_or("-");
+                let cp = format!(
+                    "{checkpoint_marker} Current session_id={sid}. Latest user request (focus on this):\n{snippet}"
+                );
+                request.messages.insert(0, crate::types::ChatMessage {
+                    role: crate::types::MessageRole::System,
+                    content: Some(cp),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+        }
+
         let mut dropped_messages = 0usize;
         let mut dropped_bytes = 0usize;
         let max_history = self.limits.max_history_messages;

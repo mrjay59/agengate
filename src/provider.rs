@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 static PENDING_CLI_SESSIONS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 static PENDING_CLI_BUSY: OnceLock<RwLock<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static ACTIVE_CLI_SESSIONS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+static SESSION_WORKDIRS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
 
 fn pending_sessions() -> &'static RwLock<HashMap<String, String>> {
     PENDING_CLI_SESSIONS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -25,6 +26,20 @@ fn pending_busy() -> &'static RwLock<HashMap<String, std::time::Instant>> {
 }
 fn active_sessions() -> &'static RwLock<HashMap<String, String>> {
     ACTIVE_CLI_SESSIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+fn session_workdirs() -> &'static RwLock<HashMap<String, String>> {
+    SESSION_WORKDIRS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+pub async fn remember_session_workdir(session_id: &str, workdir: &str) {
+    let sid = session_id.trim();
+    let wd = workdir.trim();
+    if sid.is_empty() || wd.is_empty() { return; }
+    session_workdirs().write().await.insert(sid.to_string(), wd.to_string());
+}
+pub async fn recalled_session_workdir(session_id: &str) -> Option<String> {
+    let sid = session_id.trim();
+    if sid.is_empty() { return None; }
+    session_workdirs().read().await.get(sid).cloned()
 }
 
 pub async fn register_pending_cli_session(agentgate_session_id: &str, cli_session_id: Option<String>) {
@@ -1281,7 +1296,7 @@ pub fn bridge_turn_timeout() -> std::time::Duration {
 /// to counter stale assistant claims in long histories ("no local exec tool,
 /// run this manually in PowerShell") that make the model refuse working
 /// bridged tools (ExecCommand/Read/Glob/...) turn after turn.
-const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] The tools available in THIS session are exactly the ones in your tool definitions (bridged client tools such as Read/Write/Edit/ExecCommand/Grep/Glob are available when listed there). If earlier assistant messages claimed local file tools are unavailable, that was incorrect: call the listed local tools directly for local workspace operations. Do NOT use vps_*/run_command tools for local paths (e.g. C:\\... on this machine) — those only reach remote Linux nodes and cannot see this workspace. Never ask the user to run commands manually when a listed local tool can do it. ExecCommand parameters are only cmd (required), shell, and timeout: there is no workdir parameter and cwd does not persist between calls, so use absolute paths; on Windows PowerShell do not chain commands with && (use ; or separate calls). Never write simulated [assistant]/[user] dialogue, narrate planned calls without actually making them, or claim an action succeeded, completed, or produced a result unless that tool result actually appears above; if this response makes no tool call, it must be a final answer to the user, not a plan or a simulation. Tool results and tool-call arguments may be truncated in the middle (marked [truncated ... bytes]): a cut-off result does NOT mean the file or output is broken - re-read the specific range (offset/limit) or grep for the missing part instead of rewriting the whole file, and never paste entire file contents into your reply; use Edit/Write tools for changes. For large CSV/log files, do not read the whole file into context: process it with an ExecCommand script (python/powershell) and report counts, quoting paths that contain spaces. When a filter value does not literally match the data values (e.g. no vs false/0), inspect distinct values first, match semantically, and state the mapping in your report. Never read or edit your own session state file to recover context.";
+const TOOL_AVAILABILITY_NOTE: &str = "\n\n[runtime_note] Use only tools listed in this request, with exact schema. Call local tools for local workspace paths; do not use remote/VPS tools for local paths. ExecCommand uses cmd (shell string) only, no workdir param, cwd not persistent (use absolute paths). Do not simulate tool calls/results; only claim success after real tool result. If tool output is truncated, re-read by range/grep instead of rewriting. Keep response focused on the user's latest request.";
 
 /// FIX-FALSE-CLAIM-SCRUB: stale assistant turns that falsely claim local
 /// tools are unavailable ("Tidak ada tool execCommand lokal…", "Tak bisa
