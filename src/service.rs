@@ -1,4 +1,4 @@
-use crate::bridge::BridgeServer;
+﻿use crate::bridge::BridgeServer;
 use crate::config::{BridgeConfig, ReasoningConfig, RoutingConfig, DefaultsConfig, LimitsConfig, Config};
 use crate::error::AppError;
 use crate::config::ProviderConfig;
@@ -384,49 +384,46 @@ fn window_http_messages(
         if !changed { break; }
     }
 
-    // Prefer keeping the latest genuine user instruction if it is just outside the window.
+    // Always keep the latest genuine user instruction (even if outside normal cap).
     let first_kept = keep.iter().position(|v| *v).unwrap_or(tail.len());
-    let extend_cap = max_history.saturating_mul(2).max(max_history + 8);
     if let Some(rel) = tail[..first_kept].iter().rposition(|m| {
         matches!(m.role, MessageRole::User)
             && crate::provider::is_genuine_user_instruction(m.content.as_deref())
     }) {
-        if first_kept - rel <= extend_cap {
-            for k in rel..first_kept { keep[k] = true; }
-            // Repair again for any newly included tool/assistant boundaries.
-            for _ in 0..2 {
-                let mut changed = false;
-                for idx in rel..tail.len() {
-                    if !keep[idx] { continue; }
-                    if matches!(tail[idx].role, MessageRole::Tool) {
-                        if let Some(tid) = tail[idx].tool_call_id.as_deref() {
-                            for j in (0..idx).rev() {
-                                if matches!(tail[j].role, MessageRole::Assistant)
-                                    && tail[j].tool_calls.as_ref().is_some_and(|tcs| tcs.iter().any(|tc| tc.id == tid))
-                                    && !keep[j]
-                                {
-                                    keep[j] = true; changed = true; break;
-                                }
+        for k in rel..first_kept { keep[k] = true; }
+        // Repair again for any newly included tool/assistant boundaries.
+        for _ in 0..2 {
+            let mut changed = false;
+            for idx in rel..tail.len() {
+                if !keep[idx] { continue; }
+                if matches!(tail[idx].role, MessageRole::Tool) {
+                    if let Some(tid) = tail[idx].tool_call_id.as_deref() {
+                        for j in (0..idx).rev() {
+                            if matches!(tail[j].role, MessageRole::Assistant)
+                                && tail[j].tool_calls.as_ref().is_some_and(|tcs| tcs.iter().any(|tc| tc.id == tid))
+                                && !keep[j]
+                            {
+                                keep[j] = true; changed = true; break;
                             }
                         }
                     }
-                    if matches!(tail[idx].role, MessageRole::Assistant) {
-                        if let Some(tcs) = tail[idx].tool_calls.as_ref() {
-                            for tc in tcs {
-                                for j in (idx + 1)..tail.len() {
-                                    if matches!(tail[j].role, MessageRole::Tool)
-                                        && tail[j].tool_call_id.as_deref() == Some(tc.id.as_str())
-                                        && !keep[j]
-                                    {
-                                        keep[j] = true; changed = true;
-                                    }
+                }
+                if matches!(tail[idx].role, MessageRole::Assistant) {
+                    if let Some(tcs) = tail[idx].tool_calls.as_ref() {
+                        for tc in tcs {
+                            for j in (idx + 1)..tail.len() {
+                                if matches!(tail[j].role, MessageRole::Tool)
+                                    && tail[j].tool_call_id.as_deref() == Some(tc.id.as_str())
+                                    && !keep[j]
+                                {
+                                    keep[j] = true; changed = true;
                                 }
                             }
                         }
                     }
                 }
-                if !changed { break; }
             }
+            if !changed { break; }
         }
     }
 
@@ -1727,11 +1724,12 @@ impl ServiceRegistry {
         }
         // Checkpoint: keep latest user intent visible even when token saver trims history.
         let checkpoint_marker = "[agentgate-context-checkpoint]";
-        let already_checkpoint = request.messages.iter().any(|m| {
-            matches!(m.role, crate::types::MessageRole::System)
-                && m.content.as_deref().is_some_and(|c| c.contains(checkpoint_marker))
+        // Remove stale checkpoints so we always reflect the latest user request.
+        request.messages.retain(|m| {
+            !(matches!(m.role, crate::types::MessageRole::System)
+                && m.content.as_deref().is_some_and(|c| c.contains(checkpoint_marker)))
         });
-        if !already_checkpoint {
+        {
             let last_user = request.messages.iter().rev().find_map(|m| {
                 if !matches!(m.role, crate::types::MessageRole::User) { return None; }
                 let c = m.content.as_deref()?.trim();
@@ -1745,7 +1743,9 @@ impl ServiceRegistry {
                 let cp = format!(
                     "{checkpoint_marker} Current session_id={sid}. Latest user request (focus on this):\n{snippet}"
                 );
-                request.messages.insert(0, crate::types::ChatMessage {
+                // Insert after any leading system block so it is kept as head.
+                let insert_at = request.messages.iter().take_while(|m| matches!(m.role, crate::types::MessageRole::System)).count();
+                request.messages.insert(insert_at, crate::types::ChatMessage {
                     role: crate::types::MessageRole::System,
                     content: Some(cp),
                     reasoning_content: None,
