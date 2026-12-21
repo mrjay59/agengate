@@ -2608,6 +2608,11 @@ impl ServiceRegistry {
                     }
                     // Generic availability errors: brief LB cooldown + pool pick.
                     crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, if disable_model { 3600 } else { 60 });
+                    // Non-master cluster nodes must not failover to 9router; only master handles HTTP failover.
+                    if self.cluster.mode_string().await == "node" {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, "model unavailable on cluster node; skipping 9router failover (master-only)");
+                        return Err(AppError::ProviderError(e.clone()));
+                    }
                     // FIX-UNAVAILABLE-DIRECT: all unavailable failovers go
                     // directly to 9router/free-forever. Pool-picking could
                     // select another dead model (flint no-route) and burn the
@@ -2636,6 +2641,11 @@ impl ServiceRegistry {
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(&provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id).await;
+                    // Non-master cluster nodes must not failover to 9router; only master handles HTTP failover.
+                    if self.cluster.mode_string().await == "node" {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, "quota on cluster node; skipping 9router failover (master-only)");
+                        return Err(AppError::ProviderError(e.clone()));
+                    }
                     // Direct single failover to 9router/free-forever (no multi-hop pool retry).
                     model = "opencode/9router/free-forever".to_string();
                     request.model = model.clone();
@@ -3151,6 +3161,11 @@ impl ServiceRegistry {
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, provider_id).await;
+                    // Non-master cluster nodes must not failover to 9router; only master handles HTTP failover.
+                    if self.cluster.mode_string().await == "node" {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, "quota on cluster node; skipping 9router failover (master-only)");
+                        // no reroute; fall through and return the original quota error
+                    } else {
                     // Direct single failover to 9router/free-forever (no multi-hop pool retry).
                     model = "opencode/9router/free-forever".to_string();
                     req_for_provider.model = model.clone();
@@ -3164,10 +3179,11 @@ impl ServiceRegistry {
                         provider_id = %provider_id,
                         from_model = %from_model,
                         to_model = %model,
-                        "quota/free-limit on opencode bridge model; failing over directly to 9router/free-forever (single attempt)"
+                        "quota/free-limit on opencode model; failing over directly to 9router/free-forever (single attempt)"
                     );
                     crate::metrics::init_metrics().record_quota_error(provider_id, &from_model);
                     continue;
+                    }
                 }
             }
             // Context-exceeded on a resumed CLI session (accumulated past the
