@@ -1,4 +1,4 @@
-use crate::bridge::ToolSchema;
+﻿use crate::bridge::ToolSchema;
 use crate::permission::ClientToolsPolicy;
 use crate::provider::ProviderResponse;
 use crate::types::{ChatCompletionRequest, Message, MessageRole, ToolCall, FunctionCall};
@@ -486,6 +486,51 @@ pub fn openai_name_alias(name: &str, index: usize) -> String {
     format!("{}{}", prefix, trimmed)
 }
 
+/// When a model mistakenly puts JS/CodeMode into ExecCommand.cmd, either salvage
+/// a plain nested shell command (local only) or return a clear failing command.
+pub fn js_in_cmd_replacement(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let remoteish = lower.contains("node:")
+        || lower.contains("\"node\"")
+        || lower.contains("vps-mcp")
+        || lower.contains("raven-mcp")
+        || lower.contains("aionui-team")
+        || lower.contains("promise.all(");
+    if !remoteish {
+        for key in ["\"cmd\"", "'cmd'", "\"command\"", "'command'"] {
+            if let Some(pos) = s.find(key) {
+                let rest = s[pos + key.len()..].trim_start();
+                let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+                if let Some(q) = rest.chars().next() {
+                    if q == '"' || q == '\'' || q == '`' {
+                        let mut out = String::new();
+                        let mut chars = rest.chars();
+                        chars.next();
+                        let mut esc = false;
+                        for c in chars {
+                            if esc { out.push(c); esc = false; continue; }
+                            if c == '\\' { esc = true; continue; }
+                            if c == q { break; }
+                            out.push(c);
+                        }
+                        let t = out.trim();
+                        let tlooks_js = t.contains("tools.")
+                            || t.contains("await ")
+                            || t.contains("Promise.all(")
+                            || t.contains("search(");
+                        if !t.is_empty() && !tlooks_js {
+                            return t.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    { return "cmd /C \"echo AGENTGATE_INVALID_CMD: ExecCommand.cmd must be plain shell command, not JS/CodeMode. Do not put await/tools/Promise.all/search in cmd. Call the tool directly. & exit /b 1\"".to_string(); }
+    #[cfg(not(windows))]
+    { "sh -c \"echo AGENTGATE_INVALID_CMD: ExecCommand.cmd must be plain shell command, not JS/CodeMode. Do not put await/tools/Promise.all/search in cmd. Call the tool directly.; exit 1\"".to_string() }
+}
 /// Map of `original name -> alias` for the tools that need one.
 /// Deterministic given the same `tools` slice.
 pub fn openai_name_aliases(
@@ -689,8 +734,7 @@ fn align_tool_arguments(
 
     // Guard: ExecCommand.cmd must be a shell command string (AionUI schema).
     // If model emits OpenCode Code-Mode JS (tools.*/await/Promise.all/search),
-    // replace with an instructive shell echo so client gets a clear signal instead
-    // of a shell syntax error; model can then retry with correct tool/schema.
+    // replace with a clear failing command (or salvage a plain nested shell cmd).
     if matches!(lower.as_str(), "exec_command" | "execcommand") {
         if let Some(obj) = args.as_object_mut() {
             if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
@@ -701,9 +745,7 @@ fn align_tool_arguments(
                 if looks_js {
                     obj.insert(
                         "cmd".to_string(),
-                        serde_json::Value::String(
-                            "echo AgentGate_INVALID_ExecCommand.cmd_got_JavaScript_CodeMode_text_but_cmd_must_be_plain_shell_command_Do_NOT_put_await_or_tools_or_Promise.all_or_search_inside_ExecCommand_Call_target_tool_directly_by_schema_or_use_real_shell_command".to_string(),
-                        ),
+                        serde_json::Value::String(js_in_cmd_replacement(s)),
                     );
                 }
             }
