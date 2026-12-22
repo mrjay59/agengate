@@ -1653,8 +1653,22 @@ impl BridgeSession for OpenCodeSession {
             }
         }
 
+        let mut content_out = content.trim().to_string();
+        if tool_calls.is_empty() {
+            if let Some((name, args)) = crate::openai::tools::parse_pseudo_xml_tool_call(&content_out) {
+                tracing::warn!(tool = %name, "parsed pseudo-XML tool_call from model text output");
+                tool_calls.push(crate::types::ToolCall {
+                    id: format!("xml_{}", uuid::Uuid::new_v4().simple()),
+                    r#type: "function".to_string(),
+                    function: crate::reasoning::event::FunctionCall { name, arguments: args },
+                });
+                // keep content empty-ish to avoid duplicate text+tool confusion
+                content_out.clear();
+            }
+        }
+
         Ok(SessionOutput {
-            content: content.trim().to_string(),
+            content: content_out,
             reasoning: if reasoning.trim().is_empty() {
                 None
             } else {

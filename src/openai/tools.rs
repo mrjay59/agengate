@@ -576,6 +576,41 @@ pub fn salvage_js_tool_call(s: &str) -> Option<(String, String)> {
 
     re_like(t)
 }
+/// Parse pseudo-XML tool_call text emitted by some models.
+/// Supports: <tool_call><function=ExecCommand><parameter=cmd>...</parameter></function></tool_call>
+pub fn parse_pseudo_xml_tool_call(text: &str) -> Option<(String, String)> {
+    let t = text.trim();
+    let low = t.to_lowercase();
+    if !low.contains("<tool_call") || !low.contains("<function") { return None; }
+    // extract function name
+    let fn_idx = low.find("<function=")?;
+    let after = &t[fn_idx + "<function=".len()..];
+    let name_end = after.find(|c: char| c == '>' || c.is_whitespace()).unwrap_or(after.len());
+    let name = after[..name_end].trim().trim_matches('"').trim_matches('\'');
+    if name.is_empty() { return None; }
+    // extract parameter name+value (first parameter)
+    let (p_idx, p_tag_len) = if let Some(i) = low.find("<parameter=") {
+        (i, "<parameter=".len())
+    } else {
+        let i = low.find("<param=")?;
+        (i, "<param=".len())
+    };
+    let p_after = &t[(p_idx + p_tag_len)..];
+    let p_name_end = p_after.find(|c: char| c == '>' || c.is_whitespace()).unwrap_or(p_after.len());
+    let p_name = p_after[..p_name_end].trim().trim_matches('"').trim_matches('\'').to_string();
+    let val_start = p_after.find('>')? + 1;
+    let val_rest = &p_after[val_start..];
+    let val_rest_low = val_rest.to_lowercase();
+    let val_end = val_rest_low.find("</parameter>").or_else(|| val_rest_low.find("</param>")).unwrap_or(val_rest.len());
+    let value = val_rest[..val_end].trim().to_string();
+    let mut obj = serde_json::Map::new();
+    let key = if p_name.is_empty() { "cmd".to_string() } else { p_name };
+    obj.insert(key.clone(), serde_json::Value::String(value.clone()));
+    if key != "cmd" { obj.entry("cmd".to_string()).or_insert(serde_json::Value::String(value)); }
+    let args = serde_json::Value::Object(obj).to_string();
+    Some((name.to_string(), args))
+}
+
 /// Detect intended tool name from a JS CodeMode snippet (best-effort).
 pub fn detect_js_tool_name(s: &str) -> Option<String> {
     if let Some((name, _)) = salvage_js_tool_call(s) { return Some(name); }
@@ -1363,5 +1398,14 @@ mod unalias_tests {
     fn detect_js_tool_name_finds_target() {
         let js = r#"await tools["vps-mcp"].upload_file({"local_path":"a","remote_path":"b","node":"node-ai"})"#;
         assert_eq!(crate::openai::tools::detect_js_tool_name(js).as_deref(), Some("upload_file"));
+    }
+
+    #[test]
+    fn parse_pseudo_xml_tool_call_exec_command() {
+        let t = "<tool_call>\n<function=ExecCommand>\n<parameter=cmd>\ncd C:\\Users\\EDN\\Documents\\AION\\project\\EdnAgentService; docker-compose -f docker-compose.yml ps\n</parameter>\n</function>\n</tool_call>";
+        let (name, args) = crate::openai::tools::parse_pseudo_xml_tool_call(t).unwrap();
+        assert_eq!(name, "ExecCommand");
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert!(v.get("cmd").and_then(|x| x.as_str()).unwrap().contains("docker-compose"));
     }
 }

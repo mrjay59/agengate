@@ -2608,9 +2608,11 @@ impl ServiceRegistry {
                     }
                     // Generic availability errors: brief LB cooldown + pool pick.
                     crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, if disable_model { 3600 } else { 60 });
-                    // Non-master cluster nodes must not failover to 9router; only master handles HTTP failover.
-                    if self.cluster.mode_string().await == "node" {
-                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, "model unavailable on cluster node; skipping 9router failover (master-only)");
+                    // Non-master nodes: no 9router failover. Master in HTTP mode: failover is handled by master HTTP layer, not opencode CLI.
+                    let is_node = self.cluster.mode_string().await == "node";
+                    let http_failover = self.config.read().await.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http");
+                    if is_node || http_failover {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, "skipping opencode-cli 9router failover (node or master-http mode)");
                         return Err(AppError::ProviderError(e.clone()));
                     }
                     // FIX-UNAVAILABLE-DIRECT: all unavailable failovers go
@@ -2641,9 +2643,11 @@ impl ServiceRegistry {
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(&provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id).await;
-                    // Non-master cluster nodes must not failover to 9router; only master handles HTTP failover.
-                    if self.cluster.mode_string().await == "node" {
-                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, "quota on cluster node; skipping 9router failover (master-only)");
+                    // Non-master nodes: no 9router failover. Master in HTTP mode: failover is handled by master HTTP layer, not opencode CLI.
+                    let is_node = self.cluster.mode_string().await == "node";
+                    let http_failover = self.config.read().await.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http");
+                    if is_node || http_failover {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, "skipping opencode-cli 9router failover (node or master-http mode)");
                         return Err(AppError::ProviderError(e.clone()));
                     }
                     // Direct single failover to 9router/free-forever (no multi-hop pool retry).
@@ -3161,9 +3165,11 @@ impl ServiceRegistry {
                     let from_model = model.clone();
                     self.mark_model_quota_disabled(provider_id, &from_model, "quota_exhausted").await;
                     crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, provider_id).await;
-                    // Non-master cluster nodes must not failover to 9router; only master handles HTTP failover.
-                    if self.cluster.mode_string().await == "node" {
-                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, "quota on cluster node; skipping 9router failover (master-only)");
+                    // Non-master nodes: no 9router failover. Master in HTTP mode: failover is handled by master HTTP layer, not opencode CLI.
+                    let is_node = self.cluster.mode_string().await == "node";
+                    let http_failover = self.config.read().await.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http");
+                    if is_node || http_failover {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, "skipping opencode-cli 9router failover (node or master-http mode)");
                         // no reroute; fall through and return the original quota error
                     } else {
                     // Direct single failover to 9router/free-forever (no multi-hop pool retry).
