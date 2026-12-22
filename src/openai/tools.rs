@@ -486,6 +486,140 @@ pub fn openai_name_alias(name: &str, index: usize) -> String {
     format!("{}{}", prefix, trimmed)
 }
 
+/// Try to salvage a single MCP/tool call from JS CodeMode text.
+/// Returns (tool_name, arguments_json) when a simple single call is detected.
+pub fn salvage_js_tool_call(s: &str) -> Option<(String, String)> {
+    let t = s.trim();
+    // Reject obvious multi-call / complex scripts
+    let lower = t.to_lowercase();
+    if lower.contains("promise.all(") || lower.contains("await Promise.all") { return None; }
+    let tool_calls_count = lower.matches("tools.").count() + lower.matches("tools[").count();
+    if tool_calls_count != 1 { return None; }
+
+    // Find tools.<ns>.<name>(  or tools["ns"]["name"]( or mixed
+    // Capture the final tool name and the argument object.
+    let re_like = |s: &str| -> Option<(String, String)> {
+        // locate "tools"
+        let idx = s.find("tools")?;
+        let rest = &s[idx + 5..];
+        // parse segments like .name or ["name"] or ['name']
+        let mut segs: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        let bytes = rest.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'.' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && (bytes[i] as char).is_ascii_alphanumeric() || (i < bytes.len() && (bytes[i] == b'_' || bytes[i] == b'-')) {
+                    // handle _ -
+                    if (bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-' { i += 1; } else { break; }
+                }
+                if i > start { segs.push(rest[start..i].to_string()); continue; }
+                break;
+            } else if bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
+                if i >= bytes.len() { break; }
+                let q = bytes[i] as char;
+                if q == '"' || q == '\'' {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] as char != q { i += 1; }
+                    if i > start { segs.push(rest[start..i].to_string()); }
+                    if i < bytes.len() { i += 1; } // closing quote
+                    while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
+                    if i < bytes.len() && bytes[i] == b']' { i += 1; continue; }
+                }
+                break;
+            } else if (bytes[i] as char).is_whitespace() {
+                i += 1; continue;
+            } else {
+                break;
+            }
+        }
+        if segs.is_empty() { return None; }
+        let tool_name = segs.last()?.clone();
+        // find first '(' after segments
+        let after = &rest[i..];
+        let paren = after.find('(')?;
+        let args_start = i + paren + 1;
+        let args_rest = &rest[args_start..];
+        // extract balanced (...) content
+        let mut depth = 1i32;
+        let mut in_str: Option<char> = None;
+        let mut esc = false;
+        let mut end = None;
+        for (ci, ch) in args_rest.char_indices() {
+            if esc { esc = false; continue; }
+            if let Some(q) = in_str {
+                if ch == '\\' { esc = true; continue; }
+                if ch == q { in_str = None; }
+                continue;
+            }
+            if ch == '"' || ch == '\'' || ch == '`' { in_str = Some(ch); continue; }
+            if ch == '(' { depth += 1; }
+            if ch == ')' { depth -= 1; if depth == 0 { end = Some(ci); break; } }
+        }
+        let args_raw = args_rest[..end?].trim();
+        if args_raw.is_empty() { return Some((tool_name, "{}".to_string())); }
+        // if it looks like JSON object, return as-is
+        if args_raw.starts_with('{') {
+            // try to parse as JSON; if fails, still return raw (best-effort)
+            if serde_json::from_str::<serde_json::Value>(args_raw).is_ok() {
+                return Some((tool_name, args_raw.to_string()));
+            }
+            // best-effort: wrap not possible; return None to avoid bad args
+            return None;
+        }
+        None
+    };
+
+    re_like(t)
+}
+/// Detect intended tool name from a JS CodeMode snippet (best-effort).
+pub fn detect_js_tool_name(s: &str) -> Option<String> {
+    if let Some((name, _)) = salvage_js_tool_call(s) { return Some(name); }
+    let idx = s.find("tools")?;
+    let rest = &s[idx + 5..];
+    let mut segs: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') { i += 1; }
+            if i > start { segs.push(rest[start..i].to_string()); continue; }
+            break;
+        } else if bytes[i] == b'[' {
+            i += 1;
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
+            if i >= bytes.len() { break; }
+            let q = bytes[i] as char;
+            if q == '"' || q == '\'' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && (bytes[i] as char) != q { i += 1; }
+                if i > start { segs.push(rest[start..i].to_string()); }
+                if i < bytes.len() { i += 1; }
+                while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
+                if i < bytes.len() && bytes[i] == b']' { i += 1; continue; }
+            }
+            break;
+        } else if (bytes[i] as char).is_whitespace() { i += 1; continue; }
+        else { break; }
+    }
+    segs.last().cloned()
+}
+
+/// Build a failing shell command with a dynamic message.
+pub fn js_in_cmd_error(msg: &str) -> String {
+    let safe = msg.replace('"', "'").replace('\n', " ");
+    #[cfg(windows)]
+    { return format!("cmd /C \"echo {} & exit /b 1\"", safe); }
+    #[cfg(not(windows))]
+    { format!("sh -c \"echo {}; exit 1\"", safe.replace(';', ",")) }
+}
 /// When a model mistakenly puts JS/CodeMode into ExecCommand.cmd, either salvage
 /// a plain nested shell command (local only) or return a clear failing command.
 pub fn js_in_cmd_replacement(s: &str) -> String {
@@ -526,10 +660,12 @@ pub fn js_in_cmd_replacement(s: &str) -> String {
             }
         }
     }
-    #[cfg(windows)]
-    { return "cmd /C \"echo AGENTGATE_INVALID_CMD: ExecCommand.cmd must be plain shell command, not JS/CodeMode. Do not put await/tools/Promise.all/search in cmd. Call the tool directly. & exit /b 1\"".to_string(); }
-    #[cfg(not(windows))]
-    { "sh -c \"echo AGENTGATE_INVALID_CMD: ExecCommand.cmd must be plain shell command, not JS/CodeMode. Do not put await/tools/Promise.all/search in cmd. Call the tool directly.; exit 1\"".to_string() }
+    let detected = detect_js_tool_name(s);
+    let msg = match detected.as_deref() {
+        Some(n) => format!("AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as ExecCommand/execute code (JS). Call tool '{n}' directly with its schema args."),
+        None => "AGENTGATE_INVALID_CODEMODE: ExecCommand.cmd/code contains JS CodeMode, not a shell command. Call the target tool directly with schema args.".to_string(),
+    };
+    js_in_cmd_error(&msg)
 }
 /// Map of `original name -> alias` for the tools that need one.
 /// Deterministic given the same `tools` slice.
@@ -732,21 +868,28 @@ fn align_tool_arguments(
         }
     }
 
-    // Guard: ExecCommand.cmd must be a shell command string (AionUI schema).
+    // Guard: ExecCommand/execute cmd-or-code must be shell command string (not JS CodeMode).
     // If model emits OpenCode Code-Mode JS (tools.*/await/Promise.all/search),
-    // replace with a clear failing command (or salvage a plain nested shell cmd).
-    if matches!(lower.as_str(), "exec_command" | "execcommand") {
+    // salvage plain nested shell command when safe, else return clear dynamic failing command.
+    let is_exec_like = matches!(lower.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal");
+    if is_exec_like {
         if let Some(obj) = args.as_object_mut() {
-            if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
-                let s = cmd_val;
-                let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
-                    || s.contains("Promise.all(")
-                    || (s.contains("await ") && s.contains("search("));
-                if looks_js {
-                    obj.insert(
-                        "cmd".to_string(),
-                        serde_json::Value::String(js_in_cmd_replacement(s)),
-                    );
+            let code_key = if obj.get("cmd").and_then(|x| x.as_str()).is_some() { "cmd" }
+                else if obj.get("command").and_then(|x| x.as_str()).is_some() { "command" }
+                else if obj.get("code").and_then(|x| x.as_str()).is_some() { "code" }
+                else { "" };
+            if !code_key.is_empty() {
+                if let Some(sv) = obj.get(code_key).and_then(|x| x.as_str()).map(|x| x.to_string()) {
+                    let s = sv.as_str();
+                    let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
+                        || s.contains("Promise.all(")
+                        || (s.contains("await ") && s.contains("search("));
+                    if looks_js {
+                        obj.insert(
+                            "cmd".to_string(),
+                            serde_json::Value::String(js_in_cmd_replacement(s)),
+                        );
+                    }
                 }
             }
         }
@@ -1174,8 +1317,51 @@ mod unalias_tests {
         assert_eq!(v.get("cmd").and_then(|x| x.as_str()), Some("echo hi"));
         assert!(v.get("command").is_none());
     }
+
+    #[test]
+    fn salvage_js_tool_call_extracts_vps_run_command() {
+        let js = r#"await tools["vps-mcp"].run_command({"node":"node-ai","command":"ls -la /project-ai/EAS"})"#;
+        let got = crate::openai::tools::salvage_js_tool_call(js).unwrap();
+        assert_eq!(got.0, "run_command");
+        let v: serde_json::Value = serde_json::from_str(&got.1).unwrap();
+        assert_eq!(v.get("node").and_then(|x| x.as_str()), Some("node-ai"));
+        assert_eq!(v.get("command").and_then(|x| x.as_str()), Some("ls -la /project-ai/EAS"));
+    }
+
+    #[test]
+    fn salvage_js_tool_call_extracts_upload_file() {
+        let js = r#"return await tools.vps_mcp.upload_file({"local_path":"a.tar","remote_path":"/tmp/a.tar","node":"node-ai"})"#;
+        let got = crate::openai::tools::salvage_js_tool_call(js).unwrap();
+        assert_eq!(got.0, "upload_file");
+        let v: serde_json::Value = serde_json::from_str(&got.1).unwrap();
+        assert_eq!(v.get("node").and_then(|x| x.as_str()), Some("node-ai"));
+    }
+
+    #[test]
+    fn salvage_js_tool_call_rejects_promise_all() {
+        let js = r#"await Promise.all([tools["vps-mcp"].run_command({"node":"node-ai","command":"ls"})])"#;
+        assert!(crate::openai::tools::salvage_js_tool_call(js).is_none());
+    }
+
+    #[test]
+    fn js_in_cmd_replacement_salvages_nested_local_exec() {
+        let js = r#"await tools.ExecCommand({"cmd":"git status"})"#;
+        let got = crate::openai::tools::js_in_cmd_replacement(js);
+        assert_eq!(got, "git status");
+    }
+
+    #[test]
+    fn js_in_cmd_replacement_rejects_remote_tool_js() {
+        let js = r#"await tools["vps-mcp"].run_command({"node":"node-ai","command":"ls"})"#;
+        let got = crate::openai::tools::js_in_cmd_replacement(js);
+        assert!(got.contains("AGENTGATE_INVALID_CODEMODE"));
+        assert!(got.contains("run_command"));
+        assert!(got.contains("exit"));
+    }
+
+    #[test]
+    fn detect_js_tool_name_finds_target() {
+        let js = r#"await tools["vps-mcp"].upload_file({"local_path":"a","remote_path":"b","node":"node-ai"})"#;
+        assert_eq!(crate::openai::tools::detect_js_tool_name(js).as_deref(), Some("upload_file"));
+    }
 }
-
-
-
-

@@ -1738,7 +1738,8 @@ async fn emit_event(
                 // Normalize ExecCommand arg keys for AionUI client (expects `cmd`).
                 // This is a catch-all guard for all provider paths (bridge/HTTP).
                 let emitted_lower = emitted_name.trim().to_ascii_lowercase();
-                if matches!(emitted_lower.as_str(), "exec_command" | "execcommand") {
+                let is_exec_like = matches!(emitted_lower.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal");
+                if is_exec_like {
                     if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&args_owned) {
                         if let Some(obj) = v.as_object_mut() {
                             if !obj.contains_key("cmd") {
@@ -1749,21 +1750,46 @@ async fn emit_event(
                                     }
                                 }
                             }
-                            // Guard: model sometimes emits OpenCode Code-Mode JS inside ExecCommand.cmd.
-                            // ExecCommand.cmd must be a shell command string (AionUI schema). Executing JS
-                            // in shell fails noisily; replace with an instructive command so model can retry.
+                            // Guard: model sometimes emits JS/CodeMode inside ExecCommand/execute cmd/code.
                             if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
                                 let s = cmd_val;
                                 let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
-                                    obj.insert("cmd".to_string(), serde_json::Value::String(
-                                        crate::openai::tools::js_in_cmd_replacement(s)
-                                    ));
+                                    if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
+                                        let tn = tool_name.trim().to_ascii_lowercase();
+                                        if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
+                                            if let Ok(av) = serde_json::from_str::<serde_json::Value>(&tool_args) {
+                                                if let Some(cmd) = av.get("cmd").and_then(|x| x.as_str()).or_else(|| av.get("command").and_then(|x| x.as_str())) {
+                                                    obj.insert("cmd".to_string(), serde_json::Value::String(cmd.to_string()));
+                                                } else {
+                                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_replacement(s)));
+                                                }
+                                            } else {
+                                                obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_replacement(s)));
+                                            }
+                                            args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
+                                        } else {
+                                            // Rewrite mistaken execute/ExecCommand(JS) into the intended tool call.
+                                            emitted_name = tool_name;
+                                            args_owned = tool_args;
+                                        }
+                                    } else {
+                                        let detected = crate::openai::tools::detect_js_tool_name(s);
+                                        let msg = match detected.as_deref() {
+                                            Some(n) => format!("AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as {}.code/cmd (JS). Call tool '{n}' directly with its schema args.", emitted_name),
+                                            None => format!("AGENTGATE_INVALID_CODEMODE: {}.cmd/code contains JS CodeMode, not a shell command. Call the target tool directly with schema args.", emitted_name),
+                                        };
+                                        obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&msg)));
+                                        args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
+                                    }
+                                } else {
+                                    args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                                 }
+                            } else {
+                                args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                             }
-                            args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                         }
                     }
                 }

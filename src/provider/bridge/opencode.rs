@@ -1592,7 +1592,9 @@ impl BridgeSession for OpenCodeSession {
         if !tool_calls.is_empty() {
             for tc in &mut tool_calls {
                 let lower = tc.function.name.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "exec_command" | "execcommand") {
+                let is_exec = matches!(lower.as_str(), "exec_command" | "execcommand");
+                let is_exec_like = matches!(lower.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal");
+                if is_exec_like {
                     if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
                         if let Some(obj) = v.as_object_mut() {
                             if !obj.contains_key("cmd") {
@@ -1609,15 +1611,45 @@ impl BridgeSession for OpenCodeSession {
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
-                                    obj.insert("cmd".to_string(), serde_json::Value::String(
-                                        crate::openai::tools::js_in_cmd_replacement(s).to_string()
-                                    ));
+                                    if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
+                                        let tn = tool_name.trim().to_ascii_lowercase();
+                                        if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
+                                            if let Ok(av) = serde_json::from_str::<serde_json::Value>(&tool_args) {
+                                                if let Some(cmd) = av.get("cmd").and_then(|x| x.as_str()).or_else(|| av.get("command").and_then(|x| x.as_str())) {
+                                                    obj.insert("cmd".to_string(), serde_json::Value::String(cmd.to_string()));
+                                                } else {
+                                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_replacement(s)));
+                                                }
+                                            } else {
+                                                obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_replacement(s)));
+                                            }
+                                            tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                        } else {
+                                            // Rewrite mistaken execute/ExecCommand(JS) into the intended tool call.
+                                            tc.function.name = tool_name;
+                                            tc.function.arguments = tool_args;
+                                            continue;
+                                        }
+                                    } else {
+                                        // Dynamic error message with detected tool hint when possible.
+                                        let detected = crate::openai::tools::detect_js_tool_name(s);
+                                        let msg = match detected.as_deref() {
+                                            Some(n) => format!("AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as {}.code/cmd (JS). Call tool '{n}' directly with its schema args.", tc.function.name),
+                                            None => format!("AGENTGATE_INVALID_CODEMODE: {}.cmd/code contains JS CodeMode, not a shell command. Call the target tool directly with schema args.", tc.function.name),
+                                        };
+                                        obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&msg)));
+                                        tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                    }
+                                } else {
+                                    tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                                 }
+                            } else {
+                                tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                             }
-                            tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                         }
                     }
                 }
+                let _ = is_exec;
             }
         }
 
@@ -1770,7 +1802,9 @@ impl BridgeSession for OpenCodeSession {
         if !tool_calls.is_empty() {
             for tc in &mut tool_calls {
                 let lower = tc.function.name.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "exec_command" | "execcommand") {
+                let is_exec = matches!(lower.as_str(), "exec_command" | "execcommand");
+                let is_exec_like = matches!(lower.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal");
+                if is_exec_like {
                     if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments) {
                         if let Some(obj) = v.as_object_mut() {
                             if !obj.contains_key("cmd") {
@@ -1787,15 +1821,45 @@ impl BridgeSession for OpenCodeSession {
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
-                                    obj.insert("cmd".to_string(), serde_json::Value::String(
-                                        crate::openai::tools::js_in_cmd_replacement(s).to_string()
-                                    ));
+                                    if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
+                                        let tn = tool_name.trim().to_ascii_lowercase();
+                                        if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
+                                            if let Ok(av) = serde_json::from_str::<serde_json::Value>(&tool_args) {
+                                                if let Some(cmd) = av.get("cmd").and_then(|x| x.as_str()).or_else(|| av.get("command").and_then(|x| x.as_str())) {
+                                                    obj.insert("cmd".to_string(), serde_json::Value::String(cmd.to_string()));
+                                                } else {
+                                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_replacement(s)));
+                                                }
+                                            } else {
+                                                obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_replacement(s)));
+                                            }
+                                            tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                        } else {
+                                            // Rewrite mistaken execute/ExecCommand(JS) into the intended tool call.
+                                            tc.function.name = tool_name;
+                                            tc.function.arguments = tool_args;
+                                            continue;
+                                        }
+                                    } else {
+                                        // Dynamic error message with detected tool hint when possible.
+                                        let detected = crate::openai::tools::detect_js_tool_name(s);
+                                        let msg = match detected.as_deref() {
+                                            Some(n) => format!("AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as {}.code/cmd (JS). Call tool '{n}' directly with its schema args.", tc.function.name),
+                                            None => format!("AGENTGATE_INVALID_CODEMODE: {}.cmd/code contains JS CodeMode, not a shell command. Call the target tool directly with schema args.", tc.function.name),
+                                        };
+                                        obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&msg)));
+                                        tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                    }
+                                } else {
+                                    tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                                 }
+                            } else {
+                                tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                             }
-                            tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                         }
                     }
                 }
+                let _ = is_exec;
             }
         }
 
