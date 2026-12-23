@@ -2327,20 +2327,31 @@ impl BridgeCliProvider {
         schemas: Vec<crate::bridge::ToolSchema>,
         prefixes: &[String],
     ) -> Vec<crate::bridge::ToolSchema> {
-        if prefixes.is_empty() || schemas.len() <= 1 {
+        if schemas.len() <= 1 {
             return schemas;
         }
-        let mut priority = Vec::with_capacity(schemas.len());
-        let mut rest = Vec::with_capacity(schemas.len());
+        let is_core = |name: &str| {
+            let n = name.to_ascii_lowercase();
+            matches!(n.as_str(),
+                "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|"execute"|
+                "skill_local"|"check_mcp_local"|"list_dir"|"list_files"
+            )
+        };
+        let mut core: Vec<crate::bridge::ToolSchema> = Vec::with_capacity(schemas.len());
+        let mut priority: Vec<crate::bridge::ToolSchema> = Vec::with_capacity(schemas.len());
+        let mut rest: Vec<crate::bridge::ToolSchema> = Vec::with_capacity(schemas.len());
         for schema in schemas {
-            if prefixes.iter().any(|p| !p.is_empty() && schema.name.starts_with(p.as_str())) {
+            if is_core(&schema.name) {
+                core.push(schema);
+            } else if prefixes.iter().any(|p| !p.is_empty() && schema.name.starts_with(p.as_str())) {
                 priority.push(schema);
             } else {
                 rest.push(schema);
             }
         }
-        priority.extend(rest);
-        priority
+        core.extend(priority);
+        core.extend(rest);
+        core
     }
 
     fn tool_names_preview(tools: &[crate::bridge::ToolSchema], max: usize) -> String {
@@ -2663,7 +2674,8 @@ impl CliProvider for BridgeCliProvider {
                     }
                 }
             }
-            let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
+            // Floor: keep room for core file tools + team tools so opencode-cli doesn't fall back to node-local builtins.
+            let max_inject = if is_free_model { self.limits.max_inject.max(24) } else { self.limits.max_tools.max(64) };
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes);
             let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
@@ -3088,7 +3100,8 @@ impl CliProvider for BridgeCliProvider {
                     }
                 }
             }
-            let max_inject = if is_free_model { self.limits.max_inject } else { self.limits.max_tools };
+            // Floor: keep room for core file tools + team tools so opencode-cli doesn't fall back to node-local builtins.
+            let max_inject = if is_free_model { self.limits.max_inject.max(24) } else { self.limits.max_tools.max(64) };
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes);
             let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
