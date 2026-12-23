@@ -116,6 +116,23 @@ enum Commands {
         #[arg(long, default_value_t = 8799)]
         port: u16,
     },
+
+    /// Pull and apply a binary update from master (manual/opt-in; no master-push).
+    SelfUpdate {
+        /// Master base URL (e.g. http://100.80.212.87:18790). Falls back to cluster.master_url from config.
+        #[arg(long)]
+        master: Option<String>,
+        /// Version to install (e.g. 0.3.100).
+        #[arg(long)]
+        version: String,
+        /// Admin token for master release endpoint (x-agentgate-admin-key / Bearer). Falls back to AGENTGATE_ADMIN_API_KEY env.
+        #[arg(long)]
+        token: Option<String>,
+        /// Restart agentgate service after a successful update (best-effort).
+        #[arg(long, default_value_t = true)]
+        restart: bool,
+    },
+
     /// Manage free models and their quota state
     #[command(subcommand)]
     Modelfree(ModelfreeCommand),
@@ -611,6 +628,54 @@ async fn main() -> Result<()> {
             }))?;
             println!("\nSpike-bridge completed.");
             eprintln!("Spike-bridge completed. (report saved if compat file written)");
+        }
+        Commands::SelfUpdate { master, version, token, restart } => {
+            let master_url = master
+                .clone()
+                .or_else(|| {
+                    let u = config.cluster.master_url.clone().unwrap_or_default();
+                    let u = u.trim().to_string();
+                    if u.is_empty() { None } else { Some(u) }
+                })
+                .ok_or_else(|| anyhow::anyhow!("--master is required (or set cluster.master_url in config)"))?;
+            let master_url = master_url.trim_end_matches('/').to_string();
+            let ver = version.trim().to_string();
+            if ver.is_empty() || ver.starts_with('.') || ver.contains("..") || !ver.chars().all(|c| c.is_ascii_alphanumeric() || c=='.' || c=='-' || c=='_') {
+                anyhow::bail!("invalid --version '{ver}'");
+            }
+            let artifact = if cfg!(windows) { format!("{ver}.exe") } else { ver.clone() };
+            let url = format!("{master_url}/admin/releases/{artifact}");
+            let token_val = token
+                .clone()
+                .or_else(|| std::env::var("AGENTGATE_ADMIN_API_KEY").ok().filter(|v| !v.trim().is_empty()))
+                .unwrap_or_default();
+            println!("Self-update: downloading {url}");
+            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
+            let mut req = client.get(&url);
+            if !token_val.is_empty() {
+                req = req.header("x-agentgate-admin-key", &token_val).bearer_auth(&token_val);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let header_sha = resp.headers().get("x-agentgate-sha256").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("download failed: {} {}", status, body.chars().take(400).collect::<String>());
+            }
+            let bytes = resp.bytes().await?;
+            if bytes.is_empty() { anyhow::bail!("downloaded empty artifact"); }
+            let sha = agentgate::cluster::sha256_hex(&bytes);
+            if !header_sha.is_empty() && !header_sha.eq_ignore_ascii_case(&sha) {
+                anyhow::bail!("sha256 mismatch: header {} body {}", header_sha, sha);
+            }
+            println!("Downloaded {} bytes sha256={sha}", bytes.len());
+            let outcome = agentgate::cluster::perform_binary_update(&bytes, &ver, &sha)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!("Updated: status={} version={} sha256={} backup={:?} restart_scheduled={}", outcome.status, outcome.version, outcome.sha256, outcome.backup_path, outcome.restart_scheduled);
+            if *restart && !outcome.restart_scheduled {
+                println!("Restart was not scheduled automatically; restart the agentgate service manually.");
+            }
         }
         Commands::McpShim { session, token, host, port } => {
             // FIX-SHIM-TOOLS-FILE: all config builders pass the tool schemas

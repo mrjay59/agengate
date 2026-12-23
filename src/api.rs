@@ -1759,10 +1759,9 @@ async fn emit_event(
                             // Guard: model sometimes emits JS/CodeMode inside ExecCommand/execute cmd/code.
                             if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
                                 let s = cmd_val;
-                                if let Some(path_msg) = crate::openai::tools::guard_windows_path_on_non_windows(&emitted_name, s) {
-                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&path_msg)));
-                                    args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
-                                } else {
+                                // NOTE: do NOT block Windows-path-on-Linux here. This SSE path forwards tool_calls
+                                // to the client (AionUI/bridge client) which may execute them on a different OS.
+                                // Node-local execution guards belong in the provider/bridge execution layer.
                                 let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
@@ -1804,22 +1803,17 @@ async fn emit_event(
                                 } else {
                                     args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                                 }
-                                }
                             } else {
                                 args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                             }
                         }
                     }
                 }
-                if let Some(path_msg) = crate::openai::tools::guard_windows_path_on_non_windows(&emitted_name, &args_owned) {
-                    tracing::warn!(code = "windows_path_on_non_windows_gateway_blocked", tool = %emitted_name, "Blocking Windows-path tool call on non-Windows node");
-                    emitted_name = "ExecCommand".to_string();
-                    args_owned = serde_json::json!({"cmd": crate::openai::tools::js_in_cmd_error(&path_msg)}).to_string();
-                } else if let Some(shell_msg) = crate::openai::tools::guard_linux_shell_on_windows(&emitted_name, &args_owned) {
-                    tracing::warn!(code = "linux_shell_on_windows_gateway_blocked", tool = %emitted_name, "Blocking Linux-shell tool call on Windows node");
-                    emitted_name = "ExecCommand".to_string();
-                    args_owned = serde_json::json!({"cmd": crate::openai::tools::js_in_cmd_error(&shell_msg)}).to_string();
-                }
+                // NOTE: OS-path/shell guards intentionally NOT applied here. This SSE path forwards
+                // tool_calls to the client (AionUI/MCP bridge client) which executes them on the
+                // client's OS, not the agentgate node's OS. Blocking here breaks bridged-client flows
+                // (worked before 0.3.100). If node-local execution guarding is needed, apply it in
+                // the provider/bridge execution layer instead.
                 let args = args_owned.as_str();
                 warn_windows_path_on_non_windows_gateway(&emitted_name, args);
                 send_delta(tx, ctx, serde_json::json!({
