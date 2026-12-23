@@ -132,6 +132,10 @@ pub struct LimitsConfig {
     /// then remaining tools fill the budget. Empty = no priority reordering.
     #[serde(default)]
     pub priority_tool_prefixes: Vec<String>,
+    /// Remove stale agentgate temp session workdirs older than this many hours.
+    /// 0 disables automatic cleanup.
+    #[serde(default = "default_session_workdir_max_age_hours")]
+    pub session_workdir_max_age_hours: u64,
 }
 
 impl Default for LimitsConfig {
@@ -146,6 +150,7 @@ impl Default for LimitsConfig {
             max_http_payload_bytes: default_max_http_payload_bytes(),
             minimal_toolset: false,
             priority_tool_prefixes: Vec::new(),
+            session_workdir_max_age_hours: default_session_workdir_max_age_hours(),
         }
     }
 }
@@ -275,6 +280,7 @@ fn default_max_result_bytes() -> usize { 32768 }
 fn default_max_prompt_chars() -> usize { 24000 }
 fn default_max_history_messages() -> usize { 12 }
 fn default_max_http_payload_bytes() -> usize { 262144 }
+fn default_session_workdir_max_age_hours() -> u64 { 24 }
 
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -1182,6 +1188,7 @@ max_tools = 256
 max_prompt_chars = 24000
 max_result_bytes = 32768
 max_history_messages = 12
+session_workdir_max_age_hours = 24
 priority_tool_prefixes = ["team_", "aionui-team", "vps-mcp", "vps_", "list_nodes", "run_command", "check_status", "list_dir", "system_info", "service_mgmt", "mcp__aionui-browser_", "glob", "skill_local", "check_mcp_local"]
 
 # Quota state for free models. Defaults: cooldown 600s after the first

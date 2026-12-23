@@ -42,6 +42,112 @@ pub async fn recalled_session_workdir(session_id: &str) -> Option<String> {
     session_workdirs().read().await.get(sid).cloned()
 }
 
+struct SessionWorkdirCleanup {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl SessionWorkdirCleanup {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionWorkdirCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut p = self.path.clone();
+        // If path is .../sessions/<id>/work, remove the whole session dir.
+        if p.file_name().and_then(|n| n.to_str()) == Some("work") {
+            if let Some(parent) = p.parent() {
+                p = parent.to_path_buf();
+            }
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tokio::fs::remove_dir_all(&p).await;
+            });
+        } else {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+fn agentgate_temp_sessions_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("agentgate").join("sessions")
+}
+
+pub async fn cleanup_stale_session_workdirs(max_age_hours: u64) -> anyhow::Result<(usize, usize)> {
+    let root = agentgate_temp_sessions_dir();
+    if !root.exists() {
+        return Ok((0, 0));
+    }
+    let max_age = std::time::Duration::from_secs(max_age_hours.saturating_mul(3600));
+    let now = std::time::SystemTime::now();
+    let mut scanned = 0usize;
+    let mut removed = 0usize;
+    let mut rd = tokio::fs::read_dir(&root).await?;
+    while let Some(entry) = rd.next_entry().await? {
+        scanned += 1;
+        let path = entry.path();
+        let meta = match entry.metadata().await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let modified = meta.modified().or_else(|_| meta.created()).unwrap_or(now);
+        let age = now.duration_since(modified).unwrap_or_default();
+        if age < max_age {
+            continue;
+        }
+        if tokio::fs::remove_dir_all(&path).await.is_ok() {
+            removed += 1;
+        }
+    }
+    Ok((scanned, removed))
+}
+
+pub fn spawn_session_workdir_janitor(max_age_hours: u64) {
+    if max_age_hours == 0 {
+        tracing::info!(target: "agentgate.cleanup", "session workdir janitor disabled (max_age_hours=0)");
+        return;
+    }
+    tokio::spawn(async move {
+        match cleanup_stale_session_workdirs(max_age_hours).await {
+            Ok((scanned, removed)) => {
+                if removed > 0 || scanned > 0 {
+                    tracing::info!(target: "agentgate.cleanup", reason = "startup", scanned, removed, max_age_hours, "session workdir cleanup");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "agentgate.cleanup", reason = "startup", error = %e, "session workdir cleanup failed");
+            }
+        }
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        interval.tick().await; // first tick is immediate
+        loop {
+            interval.tick().await;
+            match cleanup_stale_session_workdirs(max_age_hours).await {
+                Ok((scanned, removed)) => {
+                    if removed > 0 || scanned > 0 {
+                        tracing::info!(target: "agentgate.cleanup", reason = "interval", scanned, removed, max_age_hours, "session workdir cleanup");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "agentgate.cleanup", reason = "interval", error = %e, "session workdir cleanup failed");
+                }
+            }
+        }
+    });
+}
+
 pub async fn register_pending_cli_session(agentgate_session_id: &str, cli_session_id: Option<String>) {
     let mut map = pending_sessions().write().await;
     match cli_session_id {
@@ -372,7 +478,8 @@ impl CliProvider for CliProviderImpl {
         let session_id = uuid::Uuid::new_v4().to_string();
         let data_dir = std::env::temp_dir().join("agentgate");
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
-        tokio::fs::create_dir_all(&workdir).await.context("Failed to create session workdir")?;
+        tokio::fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
+        let _workdir_cleanup = SessionWorkdirCleanup::new(workdir.clone());
 
         let (mut cmd, stdin_prompt) = self.build_chat_command(model, &request, Some(&workdir))?;
         cmd.kill_on_drop(true);
@@ -510,7 +617,8 @@ impl CliProvider for CliProviderImpl {
         let session_id = uuid::Uuid::new_v4().to_string();
         let data_dir = std::env::temp_dir().join("agentgate");
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
-        tokio::fs::create_dir_all(&workdir).await.context("Failed to create session workdir")?;
+        tokio::fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
+        let _workdir_cleanup = SessionWorkdirCleanup::new(workdir.clone());
 
         let (mut cmd, stdin_prompt) = self.build_chat_command(model, &request, Some(&workdir))?;
         cmd.kill_on_drop(true);
@@ -2566,7 +2674,7 @@ impl CliProvider for BridgeCliProvider {
             let local_session_id = mcp_session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
             let data_dir = std::env::temp_dir().join("agentgate");
             let workdir = data_dir.join("sessions").join(&local_session_id).join("work");
-            tokio::fs::create_dir_all(&workdir).await.context("Failed to create session workdir")?;
+            tokio::fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
 
             let bridge_port: u16 = std::env::var("AGENTGATE_BRIDGE_PORT")
                 .ok()
@@ -2991,7 +3099,7 @@ impl CliProvider for BridgeCliProvider {
             let local_session_id = mcp_session_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
             let data_dir = std::env::temp_dir().join("agentgate");
             let workdir = data_dir.join("sessions").join(&local_session_id).join("work");
-            tokio::fs::create_dir_all(&workdir).await.context("Failed to create session workdir")?;
+            tokio::fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
 
             let bridge_port: u16 = std::env::var("AGENTGATE_BRIDGE_PORT")
                 .ok()

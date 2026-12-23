@@ -227,7 +227,7 @@ impl OpenCodeSession {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("agentgate"));
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
-        fs::create_dir_all(&workdir).await.context("Failed to create session workdir")?;
+        fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
 
         // Build MCP config with tool-disabling config
         let _mcp_config = Self::build_mcp_config(&mcp_token, mcp_port, &session_id, &tool_disable_config)?;
@@ -1663,6 +1663,14 @@ impl BridgeSession for OpenCodeSession {
                     function: crate::reasoning::event::FunctionCall { name, arguments: args },
                 });
                 // keep content empty-ish to avoid duplicate text+tool confusion
+                content_out.clear();
+            } else if let Some((name, args)) = crate::openai::tools::parse_json_text_tool_call(&content_out) {
+                tracing::warn!(tool = %name, "parsed JSON text tool_call from model text output");
+                tool_calls.push(crate::types::ToolCall {
+                    id: format!("txt_{}", uuid::Uuid::new_v4().simple()),
+                    r#type: "function".to_string(),
+                    function: crate::reasoning::event::FunctionCall { name, arguments: args },
+                });
                 content_out.clear();
             }
         }

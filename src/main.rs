@@ -312,6 +312,7 @@ async fn main() -> Result<()> {
                 let warm = registry.clone();
                 tokio::spawn(async move { warm.warm_model_cache().await });
             }
+            agentgate::provider::spawn_session_workdir_janitor(config.limits.session_workdir_max_age_hours);
             let cluster_for_join = registry.cluster.clone();
             let service_for_join = registry.clone();
             let app = api().with_state(registry);

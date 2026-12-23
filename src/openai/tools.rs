@@ -576,6 +576,103 @@ pub fn salvage_js_tool_call(s: &str) -> Option<(String, String)> {
 
     re_like(t)
 }
+/// Parse a plain JSON tool-call object emitted as text by some models.
+/// Accepts {"name":"Read","arguments":{...}} or {"tool":"Read","args":{...}} etc.
+pub fn parse_json_text_tool_call(text: &str) -> Option<(String, String)> {
+    let t = text.trim();
+    if t.is_empty() { return None; }
+    fn normalize_invalid_json_escapes(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.peek().copied() {
+                    Some('"') | Some('\\') | Some('/') | Some('b') | Some('f') | Some('n') | Some('r') | Some('t') | Some('u') => {
+                        out.push('\\');
+                    }
+                    Some(_) | None => {
+                        out.push('\\');
+                        out.push('\\');
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    let try_parse = |s: &str| -> Option<(String, String)> {
+        let v: serde_json::Value = serde_json::from_str(s).ok()
+            .or_else(|| serde_json::from_str::<serde_json::Value>(&normalize_invalid_json_escapes(s)).ok())?;
+        let obj = v.as_object()?;
+        let name = obj.get("name").or_else(|| obj.get("tool")).or_else(|| obj.get("function").and_then(|f| f.get("name")).or_else(|| obj.get("function")))?;
+        let name = match name { serde_json::Value::String(s) => s.trim().to_string(), _ => return None };
+        if name.is_empty() || name.len() > 200 { return None; }
+        // require a tool-call-ish key to avoid parsing arbitrary JSON objects
+        let has_args_key = obj.contains_key("arguments") || obj.contains_key("args") || obj.contains_key("parameters") || obj.contains_key("input") || (obj.contains_key("function") && obj.contains_key("name"));
+        let has_name_key = obj.contains_key("name") || obj.contains_key("tool") || (obj.contains_key("function") && (obj.contains_key("arguments") || obj.get("function").and_then(|f| f.get("name")).is_some()));
+        if !has_name_key || (!has_args_key && !obj.contains_key("tool")) { return None; }
+        let args_val = obj.get("arguments").or_else(|| obj.get("args")).or_else(|| obj.get("parameters")).or_else(|| obj.get("input")).or_else(|| obj.get("function").and_then(|f| f.get("arguments")));
+        let args = match args_val {
+            Some(serde_json::Value::String(s)) => {
+                if serde_json::from_str::<serde_json::Value>(s).is_ok() { s.clone() }
+                else if let Ok(fixed) = serde_json::from_str::<serde_json::Value>(&normalize_invalid_json_escapes(s)) { serde_json::to_string(&fixed).ok()? }
+                else { serde_json::to_string(&serde_json::Value::String(s.clone())).ok()? }
+            }
+            Some(v @ serde_json::Value::Object(_)) => serde_json::to_string(v).ok()?,
+            Some(serde_json::Value::Null) | None => "{}".to_string(),
+            Some(other) => serde_json::to_string(other).ok()?,
+        };
+        Some((name, args))
+    };
+
+    if let Some(r) = try_parse(t) { return Some(r); }
+
+    // Fallback: extract the last JSON object that looks like a tool call.
+    let mut i = 0usize;
+    let mut last: Option<(String, String)> = None;
+    while i < t.len() {
+        if t.as_bytes()[i] == b'{' {
+            let mut depth = 0i32;
+            let mut end = None;
+            let mut in_str = false;
+            let mut esc = false;
+            for (j, ch) in t[i..].char_indices() {
+                if in_str {
+                    if esc { esc = false; continue; }
+                    if ch == '\\' { esc = true; continue; }
+                    if ch == '"' { in_str = false; }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '{' => depth += 1,
+                    '}' => { depth -= 1; if depth == 0 { end = Some(i + j + ch.len_utf8()); break; } }
+                    _ => {}
+                }
+            }
+            if let Some(e) = end {
+                let cand = &t[i..e];
+                if let Some(r) = try_parse(cand) { last = Some(r); }
+                i = e;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    // Only accept extracted JSON if the remaining text looks like a tool-call echo (short/marker-y)
+    // to avoid hijacking normal responses that happen to contain a JSON example.
+    if let Some((ref name, _)) = last {
+        let lower = t.to_lowercase();
+        let looks_like_echo = lower.contains("[next step]")
+            || lower.contains("[check existing")
+            || lower.contains(&format!("[{}]", name.to_lowercase()))
+            || t.lines().count() <= 4;
+        if looks_like_echo { return last; }
+    }
+    None
+}
+
 /// Parse pseudo-XML tool_call text emitted by some models.
 /// Supports: <tool_call><function=ExecCommand><parameter=cmd>...</parameter></function></tool_call>
 pub fn parse_pseudo_xml_tool_call(text: &str) -> Option<(String, String)> {
@@ -1407,5 +1504,16 @@ mod unalias_tests {
         assert_eq!(name, "ExecCommand");
         let v: serde_json::Value = serde_json::from_str(&args).unwrap();
         assert!(v.get("cmd").and_then(|x| x.as_str()).unwrap().contains("docker-compose"));
+    }
+
+    #[test]
+    fn parse_json_text_tool_call_read_echo() {
+        let t = r#"[Read] [proxy_vpn.rs] [check existing code]. [next step].
+
+{"name": "Read", "arguments": {"file_path": "C:\Users\EDN\Documents\AION\project\EdnAgentService\agent\src\modules\proxy_vpn.rs"}}"#;
+        let (name, args) = crate::openai::tools::parse_json_text_tool_call(t).unwrap();
+        assert_eq!(name, "Read");
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v.get("file_path").and_then(|x| x.as_str()), Some(r"C:\Users\EDN\Documents\AION\project\EdnAgentService\agent\src\modules\proxy_vpn.rs"));
     }
 }
