@@ -1753,10 +1753,17 @@ async fn emit_event(
                             // Guard: model sometimes emits JS/CodeMode inside ExecCommand/execute cmd/code.
                             if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
                                 let s = cmd_val;
+                                if let Some(path_msg) = crate::openai::tools::guard_windows_path_on_non_windows(&emitted_name, s) {
+                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&path_msg)));
+                                    args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
+                                } else {
                                 let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
+                                    let tname = emitted_name.trim().to_ascii_lowercase();
+                                    let is_shell_exec = matches!(tname.as_str(), "exec_command" | "execcommand" | "bash" | "shell" | "sh" | "terminal");
+                                    let is_codemode_execute = tname == "execute";
                                     if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
                                         let tn = tool_name.trim().to_ascii_lowercase();
                                         if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
@@ -1775,6 +1782,10 @@ async fn emit_event(
                                             emitted_name = tool_name;
                                             args_owned = tool_args;
                                         }
+                                    } else if is_codemode_execute && !is_shell_exec {
+                                        // Legit OpenCode CodeMode execute: JS is expected here.
+                                        // Don't block non-salvageable scripts (search/multi-step/control flow).
+                                        args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                                     } else {
                                         let detected = crate::openai::tools::detect_js_tool_name(s);
                                         let msg = match detected.as_deref() {
@@ -1787,11 +1798,17 @@ async fn emit_event(
                                 } else {
                                     args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                                 }
+                                }
                             } else {
                                 args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                             }
                         }
                     }
+                }
+                if let Some(path_msg) = crate::openai::tools::guard_windows_path_on_non_windows(&emitted_name, &args_owned) {
+                    tracing::warn!(code = "windows_path_on_non_windows_gateway_blocked", tool = %emitted_name, "Blocking Windows-path tool call on non-Windows node");
+                    emitted_name = "ExecCommand".to_string();
+                    args_owned = serde_json::json!({"cmd": crate::openai::tools::js_in_cmd_error(&path_msg)}).to_string();
                 }
                 let args = args_owned.as_str();
                 warn_windows_path_on_non_windows_gateway(&emitted_name, args);

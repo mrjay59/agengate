@@ -1671,7 +1671,7 @@ impl ServiceRegistry {
     /// non-stream), which includes the cluster master's HTTP quota
     /// failover to 9router. CLI/bridge paths keep their existing
     /// render-time windowing. Logs only when something was dropped.
-    fn apply_http_payload_window(
+    async fn apply_http_payload_window(
         &self,
         request: &mut crate::types::ChatCompletionRequest,
         provider_id: &str,
@@ -1740,8 +1740,14 @@ impl ServiceRegistry {
                 let mut snippet = user_text.chars().take(1200).collect::<String>();
                 if user_text.chars().count() > 1200 { snippet.push_str(" ...[truncated]"); }
                 let sid = request.session_id.as_deref().unwrap_or("-");
+                let wd = if sid != "-" {
+                    crate::provider::recalled_session_workdir(sid).await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let wd_line = if wd.trim().is_empty() { String::new() } else { format!(" workdir={wd}") };
                 let cp = format!(
-                    "{checkpoint_marker} Current session_id={sid}. Latest user request (focus on this):\n{snippet}"
+                    "{checkpoint_marker} Current session_id={sid}.{wd_line} Latest user request (focus on this). Use absolute paths; do not rely on implicit cwd.\n{snippet}"
                 );
                 // Insert after any leading system block so it is kept as head.
                 let insert_at = request.messages.iter().take_while(|m| matches!(m.role, crate::types::MessageRole::System)).count();
@@ -2398,7 +2404,7 @@ impl ServiceRegistry {
             == ExecutionMode::Http
         {
             if let Some(provider) = self.http_provider(&provider_id).await {
-                self.apply_http_payload_window(&mut request, &provider_id, &requested_model);
+                self.apply_http_payload_window(&mut request, &provider_id, &requested_model).await;
                 let upstream_model = self
                     .upstream_model_for(&requested_model)
                     .await
@@ -3674,7 +3680,7 @@ impl ServiceRegistry {
                     .unwrap_or(&request.model)
                     .to_string();
                 let model_for_log = request.model.clone();
-                self.apply_http_payload_window(&mut request, provider_id, &model_for_log);
+                self.apply_http_payload_window(&mut request, provider_id, &model_for_log).await;
                 let req = request.clone();
                 let sticky = req.session_id.clone();
                 tokio::spawn(async move {
@@ -5091,67 +5097,67 @@ mod byte_cap_tests {
         }
     }
 
-    #[test]
-    fn byte_cap_noop_when_under_budget() {
+    #[tokio::test]
+    async fn byte_cap_noop_when_under_budget() {
         let reg = registry_with_budget(100_000);
         let mut req = make_request(vec![user_msg("hello")]);
-        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model").await;
         assert_eq!(req.messages.len(), 1);
         assert_eq!(req.messages[0].content.as_deref(), Some("hello"));
     }
 
-    #[test]
-    fn byte_cap_drops_oldest_non_system_first() {
+    #[tokio::test]
+    async fn byte_cap_drops_oldest_non_system_first() {
         let reg = registry_with_budget(50); // tiny budget, forces drop of older non-system
         let mut req = make_request(vec![
             system_msg("system prompt"),
             user_msg("old message"),
             user_msg("last message"),
         ]);
-        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model").await;
         // System + last message preserved, oldest non-system dropped
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].role, crate::types::MessageRole::System);
         assert_eq!(req.messages[1].content.as_deref(), Some("last message"));
     }
 
-    #[test]
-    fn byte_cap_preserves_last_message_even_if_over_budget() {
+    #[tokio::test]
+    async fn byte_cap_preserves_last_message_even_if_over_budget() {
         let reg = registry_with_budget(10); // extremely tiny
         let mut req = make_request(vec![
             system_msg("sys"),
             user_msg("this is a long message that definitely exceeds 10 bytes"),
         ]);
-        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model").await;
         // Both preserved because single oversized message is kept
         assert_eq!(req.messages.len(), 2);
     }
 
-    #[test]
-    fn byte_cap_disabled_when_zero() {
+    #[tokio::test]
+    async fn byte_cap_disabled_when_zero() {
         let reg = registry_with_budget(0);
         let mut req = make_request(vec![user_msg(
             "a very long message that would normally be dropped",
         )]);
-        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model").await;
         assert_eq!(req.messages.len(), 1);
     }
 
-    #[test]
-    fn byte_cap_preserves_system_at_head() {
+    #[tokio::test]
+    async fn byte_cap_preserves_system_at_head() {
         let reg = registry_with_budget(50);
         let mut req = make_request(vec![
             system_msg("system instructions here"),
             user_msg("msg1"),
             user_msg("msg2"),
         ]);
-        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model").await;
         // System always first
         assert_eq!(req.messages[0].role, crate::types::MessageRole::System);
     }
 
-    #[test]
-    fn byte_cap_system_bytes_counted_in_budget() {
+    #[tokio::test]
+    async fn byte_cap_system_bytes_counted_in_budget() {
         // A large system prompt takes up most of the budget, so only the last
         // user message survives even though an earlier one would normally fit.
         let large_sys = "system instructions here".to_string() + &"x".repeat(200);
@@ -5161,7 +5167,7 @@ mod byte_cap_tests {
             user_msg("mid message"),
             user_msg("last message"),
         ]);
-        reg.apply_http_payload_window(&mut req, "test-provider", "test-model");
+        reg.apply_http_payload_window(&mut req, "test-provider", "test-model").await;
         // System preserved at head; mid dropped (budget eaten by system + last);
         // last preserved.
         assert_eq!(req.messages[0].role, crate::types::MessageRole::System);

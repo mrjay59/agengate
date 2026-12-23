@@ -744,13 +744,44 @@ pub fn detect_js_tool_name(s: &str) -> Option<String> {
     segs.last().cloned()
 }
 
+/// Guard: on non-Windows nodes, local file/shell tool calls targeting a Windows absolute path
+/// will fail. Return an actionable error to surface to the model instead of a confusing miss.
+pub fn guard_windows_path_on_non_windows(name: &str, arguments: &str) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    let localish = matches!(lower.as_str(),
+        "read"|"write"|"edit"|"glob"|"grep"|"bash"|"shell"|"sh"|"terminal"|"exec_command"|"execcommand"|"execute"|"create"|"view"|"cat"|"multiedit"|"multi_edit"|"patch"|"ls"|"list_dir"|"list_files"
+    );
+    if !localish { return None; }
+    let has_win_drive = arguments.chars().collect::<Vec<_>>().windows(3).any(|w| {
+        w[0].is_ascii_alphabetic() && w[1] == ':' && (w[2] == '\\' || w[2] == '/')
+    });
+    let has_unc = arguments.contains("\\\\");
+    if !(has_win_drive || has_unc) { return None; }
+    Some(format!(
+        "AGENTGATE_PATH_GUARD: tool '{name}' was given a Windows path but this agentgate node is running on Linux. Local file/shell tools execute on the node OS. Run this task on a Windows node (e.g. local-pc/home-pc) or provide a path accessible on this Linux node. Args: {}",
+        arguments.chars().take(300).collect::<String>()
+    ))
+}
+
 /// Build a failing shell command with a dynamic message.
 pub fn js_in_cmd_error(msg: &str) -> String {
-    let safe = msg.replace('"', "'").replace('\n', " ");
+    let safe: String = msg
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | ' ' | '.' | ',' | ':' | '/' | '=' | '-' | '_' | '+' => c,
+            _ => ' ',
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     #[cfg(windows)]
-    { return format!("cmd /C \"echo {} & exit /b 1\"", safe); }
+    { return format!("cmd /C echo {}& exit /b 1", safe); }
     #[cfg(not(windows))]
-    { format!("sh -c \"echo {}; exit 1\"", safe.replace(';', ",")) }
+    { format!("sh -c 'echo {}; exit 1'", safe) }
 }
 /// When a model mistakenly puts JS/CodeMode into ExecCommand.cmd, either salvage
 /// a plain nested shell command (local only) or return a clear failing command.

@@ -475,11 +475,21 @@ impl CliProvider for CliProviderImpl {
         request: ChatCompletionRequest,
     ) -> Result<ProviderResponse, anyhow::Error> {
         // Create empty session workdir per spec §11.3
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let req_sid = request.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (session_id, ephemeral_workdir) = if let Some(sid) = req_sid {
+            let safe: String = sid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+            (format!("req-{}", safe), false)
+        } else {
+            (uuid::Uuid::new_v4().to_string(), true)
+        };
         let data_dir = std::env::temp_dir().join("agentgate");
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
         tokio::fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
-        let _workdir_cleanup = SessionWorkdirCleanup::new(workdir.clone());
+        if let Some(sid) = request.session_id.as_deref() {
+            crate::provider::remember_session_workdir(sid, &workdir.to_string_lossy()).await;
+        }
+        let mut _workdir_cleanup = SessionWorkdirCleanup::new(workdir.clone());
+        if !ephemeral_workdir { _workdir_cleanup.disarm(); }
 
         let (mut cmd, stdin_prompt) = self.build_chat_command(model, &request, Some(&workdir))?;
         cmd.kill_on_drop(true);
@@ -614,11 +624,21 @@ impl CliProvider for CliProviderImpl {
         tx: mpsc::Sender<RunEvent>,
     ) -> Result<(), anyhow::Error> {
         // Create empty session workdir per spec §11.3
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let req_sid = request.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (session_id, ephemeral_workdir) = if let Some(sid) = req_sid {
+            let safe: String = sid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+            (format!("req-{}", safe), false)
+        } else {
+            (uuid::Uuid::new_v4().to_string(), true)
+        };
         let data_dir = std::env::temp_dir().join("agentgate");
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
         tokio::fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
-        let _workdir_cleanup = SessionWorkdirCleanup::new(workdir.clone());
+        if let Some(sid) = request.session_id.as_deref() {
+            crate::provider::remember_session_workdir(sid, &workdir.to_string_lossy()).await;
+        }
+        let mut _workdir_cleanup = SessionWorkdirCleanup::new(workdir.clone());
+        if !ephemeral_workdir { _workdir_cleanup.disarm(); }
 
         let (mut cmd, stdin_prompt) = self.build_chat_command(model, &request, Some(&workdir))?;
         cmd.kill_on_drop(true);
@@ -1918,6 +1938,7 @@ struct StreamSessionCleanupGuard {
     session: Option<Arc<dyn crate::provider::bridge::BridgeSession + Send + Sync>>,
     persistent_sessions: Option<Arc<tokio::sync::RwLock<HashMap<String, PersistentSession>>>>,
     session_id: String,
+    keep_alive: bool,
     armed: bool,
 }
 
@@ -1929,14 +1950,24 @@ impl Drop for StreamSessionCleanupGuard {
         let Some(session) = self.session.take() else { return };
         let persistent = self.persistent_sessions.take();
         let sid = self.session_id.clone();
+        let keep_alive = self.keep_alive;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Some(map) = persistent {
-                    let mut sessions = map.write().await;
-                    sessions.remove(&sid);
+                if keep_alive {
+                    // Do not kill resumable sessions on stream abort/disconnect; store for reuse.
+                    if let Some(map) = persistent {
+                        let mut sessions = map.write().await;
+                        sessions.insert(sid.clone(), PersistentSession { session: session.clone(), created_at: std::time::Instant::now() });
+                    }
+                    tracing::info!(target: "bridge.cli", session_id = %sid, "stream aborted; preserving keep-alive CLI session (orphan guard)");
+                } else {
+                    if let Some(map) = persistent {
+                        let mut sessions = map.write().await;
+                        sessions.remove(&sid);
+                    }
+                    tracing::info!(target: "bridge.cli", session_id = %sid, "stream aborted; closing CLI session (orphan guard)");
+                    let _ = session.close().await;
                 }
-                tracing::info!(target: "bridge.cli", session_id = %sid, "stream aborted; closing CLI session (orphan guard)");
-                let _ = session.close().await;
             });
         }
     }
@@ -3380,6 +3411,7 @@ impl CliProvider for BridgeCliProvider {
             session: Some(session_for_completion.clone()),
             persistent_sessions: Some(persistent_sessions_clone.clone()),
             session_id: session_id_for_cleanup.clone(),
+            keep_alive: keep_alive_flag,
             armed: true,
         };
 
@@ -3643,13 +3675,15 @@ impl CliProvider for BridgeCliProvider {
                 tracing::info!(
                     target: "bridge.cli",
                     session_id = %session_id_for_cleanup,
-                    "client disconnected; cancelling CLI turn"
+                    keep_alive = keep_alive_flag,
+                    should_store = should_store_flag,
+                    "client disconnected during CLI stream"
                 );
             }
 
             // Cleanup session
-            if client_disconnected {
-                // Client gone: do not keep an abandoned mid-turn session alive.
+            if client_disconnected && !(keep_alive_flag && should_store_flag) {
+                // Client gone and session is not resumable: do not keep an abandoned mid-turn session alive.
                 // Remove from persistent cache if present, then close.
                 let mut sessions = persistent_sessions_clone.write().await;
                 if let Some(old) = sessions.remove(&session_id_for_cleanup) {
@@ -3662,6 +3696,8 @@ impl CliProvider for BridgeCliProvider {
             } else if !keep_alive_flag {
                 let _ = session_for_cleanup_task.close().await;
             } else if should_store_flag {
+                // Store session for reuse (including resumable sessions after client disconnect,
+                // so the next turn can resume instead of forcing a cold restart).
                 // Bound the persistent-session cache the same way as the
                 // non-stream path (TTL + cap) so CLI child processes don't pile up.
                 let mut sessions = persistent_sessions_clone.write().await;

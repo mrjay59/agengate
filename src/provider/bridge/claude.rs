@@ -186,6 +186,7 @@ impl ClaudeSession {
             .unwrap_or_else(|| std::env::temp_dir().join("agentgate"));
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
         fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
+        crate::provider::remember_session_workdir(&session_id, &workdir.to_string_lossy()).await;
 
         // Build MCP config with tool-disabling config
         let mcp_config = Self::build_mcp_config(&mcp_token, mcp_port, &session_id, &tool_disable_config, &transport, &config.tools)?;

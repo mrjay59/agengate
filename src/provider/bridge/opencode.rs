@@ -228,6 +228,7 @@ impl OpenCodeSession {
             .unwrap_or_else(|| std::env::temp_dir().join("agentgate"));
         let workdir = data_dir.join("sessions").join(&session_id).join("work");
         fs::create_dir_all(&workdir).await.with_context(|| format!("Failed to create session workdir: {}", workdir.display()))?;
+        crate::provider::remember_session_workdir(&session_id, &workdir.to_string_lossy()).await;
 
         // Build MCP config with tool-disabling config
         let _mcp_config = Self::build_mcp_config(&mcp_token, mcp_port, &session_id, &tool_disable_config)?;
@@ -1607,10 +1608,17 @@ impl BridgeSession for OpenCodeSession {
                             }
                             if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
                                 let s = cmd_val;
+                                if let Some(path_msg) = crate::openai::tools::guard_windows_path_on_non_windows(&tc.function.name, s) {
+                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&path_msg)));
+                                    tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                } else {
                                 let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
+                                    let tname = tc.function.name.trim().to_ascii_lowercase();
+                                    let is_shell_exec = matches!(tname.as_str(), "exec_command" | "execcommand" | "bash" | "shell" | "sh" | "terminal");
+                                    let is_codemode_execute = tname == "execute";
                                     if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
                                         let tn = tool_name.trim().to_ascii_lowercase();
                                         if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
@@ -1630,6 +1638,10 @@ impl BridgeSession for OpenCodeSession {
                                             tc.function.arguments = tool_args;
                                             continue;
                                         }
+                                    } else if is_codemode_execute && !is_shell_exec {
+                                        // Legit OpenCode CodeMode execute: JS is expected here.
+                                        // Don't block non-salvageable scripts (search/multi-step/control flow).
+                                        tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                                     } else {
                                         // Dynamic error message with detected tool hint when possible.
                                         let detected = crate::openai::tools::detect_js_tool_name(s);
@@ -1642,6 +1654,7 @@ impl BridgeSession for OpenCodeSession {
                                     }
                                 } else {
                                     tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                }
                                 }
                             } else {
                                 tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
@@ -1839,10 +1852,17 @@ impl BridgeSession for OpenCodeSession {
                             }
                             if let Some(cmd_val) = obj.get("cmd").and_then(|x| x.as_str()) {
                                 let s = cmd_val;
+                                if let Some(path_msg) = crate::openai::tools::guard_windows_path_on_non_windows(&tc.function.name, s) {
+                                    obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&path_msg)));
+                                    tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                } else {
                                 let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
                                     || s.contains("Promise.all(")
                                     || (s.contains("await ") && s.contains("search("));
                                 if looks_js {
+                                    let tname = tc.function.name.trim().to_ascii_lowercase();
+                                    let is_shell_exec = matches!(tname.as_str(), "exec_command" | "execcommand" | "bash" | "shell" | "sh" | "terminal");
+                                    let is_codemode_execute = tname == "execute";
                                     if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
                                         let tn = tool_name.trim().to_ascii_lowercase();
                                         if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
@@ -1862,6 +1882,10 @@ impl BridgeSession for OpenCodeSession {
                                             tc.function.arguments = tool_args;
                                             continue;
                                         }
+                                    } else if is_codemode_execute && !is_shell_exec {
+                                        // Legit OpenCode CodeMode execute: JS is expected here.
+                                        // Don't block non-salvageable scripts (search/multi-step/control flow).
+                                        tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
                                     } else {
                                         // Dynamic error message with detected tool hint when possible.
                                         let detected = crate::openai::tools::detect_js_tool_name(s);
@@ -1874,6 +1898,7 @@ impl BridgeSession for OpenCodeSession {
                                     }
                                 } else {
                                     tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
+                                }
                                 }
                             } else {
                                 tc.function.arguments = serde_json::to_string(&v).unwrap_or_else(|_| tc.function.arguments.clone());
