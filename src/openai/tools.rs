@@ -744,6 +744,25 @@ pub fn detect_js_tool_name(s: &str) -> Option<String> {
     segs.last().cloned()
 }
 
+/// Guard: on Windows nodes, shell commands that are clearly Linux-style will fail in PowerShell.
+/// Return an actionable error to surface to the model instead of retry loops.
+pub fn guard_linux_shell_on_windows(name: &str, arguments: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    let shellish = matches!(lower.as_str(), "exec_command"|"execcommand"|"bash"|"shell"|"sh"|"terminal"|"execute");
+    if !shellish { return None; }
+    let s = arguments.to_lowercase();
+    let linuxy = s.contains("/etc/") || s.contains("/root/") || s.contains("/usr/") || s.contains("/var/") || s.contains("/tmp/") || s.contains("/home/") ||
+        s.contains("grep ") || s.contains(" tail ") || s.contains("| tail") || s.contains("&& echo") || s.contains("2>/dev/null");
+    if !linuxy { return None; }
+    Some(format!(
+        "AGENTGATE_SHELL_GUARD: node_os=windows but tool '{name}' looks like a Linux shell command. Use Windows/PowerShell-compatible commands or a tool that works on this node. Args: {}",
+        arguments.chars().take(300).collect::<String>()
+    ))
+}
+
 /// Guard: on non-Windows nodes, local file/shell tool calls targeting a Windows absolute path
 /// will fail. Return an actionable error to surface to the model instead of a confusing miss.
 pub fn guard_windows_path_on_non_windows(name: &str, arguments: &str) -> Option<String> {
@@ -755,13 +774,26 @@ pub fn guard_windows_path_on_non_windows(name: &str, arguments: &str) -> Option<
         "read"|"write"|"edit"|"glob"|"grep"|"bash"|"shell"|"sh"|"terminal"|"exec_command"|"execcommand"|"execute"|"create"|"view"|"cat"|"multiedit"|"multi_edit"|"patch"|"ls"|"list_dir"|"list_files"
     );
     if !localish { return None; }
-    let has_win_drive = arguments.chars().collect::<Vec<_>>().windows(3).any(|w| {
-        w[0].is_ascii_alphabetic() && w[1] == ':' && (w[2] == '\\' || w[2] == '/')
-    });
+    let chars: Vec<char> = arguments.chars().collect();
+    let mut has_win_drive = false;
+    for i in 0..chars.len().saturating_sub(2) {
+        if chars[i].is_ascii_alphabetic() && chars[i + 1] == ':' && (chars[i + 2] == '\\' || chars[i + 2] == '/') {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                let p = chars[i - 1];
+                p.is_whitespace() || matches!(p, '"' | '\'' | '`' | '=' | '(' | '[' | '{' | '>' | ';' | ',' | ':' )
+            };
+            if prev_ok {
+                has_win_drive = true;
+                break;
+            }
+        }
+    }
     let has_unc = arguments.contains("\\\\");
     if !(has_win_drive || has_unc) { return None; }
     Some(format!(
-        "AGENTGATE_PATH_GUARD: tool '{name}' was given a Windows path but this agentgate node is running on Linux. Local file/shell tools execute on the node OS. Run this task on a Windows node (e.g. local-pc/home-pc) or provide a path accessible on this Linux node. Args: {}",
+        "AGENTGATE_PATH_GUARD: tool '{name}' was given a Windows path but this agentgate node is running on Linux (node_os=linux). Local file/shell tools execute on the node OS and cannot access this Windows path. Use a path accessible on this node, or run the session on a node that can access that workspace. Args: {}",
         arguments.chars().take(300).collect::<String>()
     ))
 }

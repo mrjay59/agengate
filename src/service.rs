@@ -1746,8 +1746,30 @@ impl ServiceRegistry {
                     String::new()
                 };
                 let wd_line = if wd.trim().is_empty() { String::new() } else { format!(" workdir={wd}") };
+                let node_os = std::env::consts::OS;
+                // Best-effort workspace path hint from latest user request (helps after history trim).
+                let path_hint = {
+                    let mut found: Option<String> = None;
+                    let chars: Vec<char> = user_text.chars().collect();
+                    for i in 0..chars.len().saturating_sub(2) {
+                        if chars[i].is_ascii_alphabetic() && chars[i+1] == ':' && (chars[i+2] == '\\' || chars[i+2] == '/') {
+                            let end = chars.iter().skip(i).take(260).take_while(|c| !c.is_whitespace() && **c != '"' && **c != '\'' && **c != '`').collect::<String>();
+                            if end.len() > 3 { found = Some(end); break; }
+                        }
+                    }
+                    if found.is_none() {
+                        for token in user_text.split_whitespace() {
+                            if (token.starts_with("/home/") || token.starts_with("/project-ai/") || token.starts_with("/opt/") || token.starts_with("/var/") || token.starts_with("/srv/")) && token.len() > 4 {
+                                found = Some(token.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';').chars().take(260).collect());
+                                break;
+                            }
+                        }
+                    }
+                    found
+                };
+                let path_hint_line = path_hint.as_ref().map(|p| format!(" workspace_hint={p}")).unwrap_or_default();
                 let cp = format!(
-                    "{checkpoint_marker} Current session_id={sid}.{wd_line} Latest user request (focus on this). Use absolute paths; do not rely on implicit cwd.\n{snippet}"
+                    "{checkpoint_marker} Current session_id={sid} node_os={node_os}.{wd_line}{path_hint_line} Latest user request (focus on this). Use absolute paths; do not rely on implicit cwd. Match commands to node_os.\n{snippet}"
                 );
                 // Insert after any leading system block so it is kept as head.
                 let insert_at = request.messages.iter().take_while(|m| matches!(m.role, crate::types::MessageRole::System)).count();

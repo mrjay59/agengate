@@ -1538,18 +1538,24 @@ fn find_windows_abs_path(text: &str) -> Option<String> {
         if b.is_ascii_alphabetic() && i + 2 < len && bytes[i + 1] == b':' {
             let sep = bytes[i + 2];
             if sep == b'\\' || sep == b'/' {
-                // capture a small snippet around the match
-                let start = i;
-                let mut end = i + 3;
-                while end < len {
-                    let c = bytes[end];
-                    if c == b'"' || c == b'\'' || c.is_ascii_whitespace() || c == b',' || c == b'}' || c == b']' {
-                        break;
+                let prev_ok = if i == 0 { true } else {
+                    let p = bytes[i - 1] as char;
+                    p.is_whitespace() || matches!(p, '"' | '\'' | '`' | '=' | '(' | '[' | '{' | '>' | ';' | ',' | ':')
+                };
+                if prev_ok {
+                    // capture a small snippet around the match
+                    let start = i;
+                    let mut end = i + 3;
+                    while end < len {
+                        let c = bytes[end];
+                        if c == b'"' || c == b'\'' || c.is_ascii_whitespace() || c == b',' || c == b'}' || c == b']' {
+                            break;
+                        }
+                        end += 1;
+                        if end - start > 120 { break; }
                     }
-                    end += 1;
-                    if end - start > 120 { break; }
+                    return Some(text[start..end].to_string());
                 }
-                return Some(text[start..end].to_string());
             }
         }
         // UNC path: \\server\share or //server/share
@@ -1809,6 +1815,10 @@ async fn emit_event(
                     tracing::warn!(code = "windows_path_on_non_windows_gateway_blocked", tool = %emitted_name, "Blocking Windows-path tool call on non-Windows node");
                     emitted_name = "ExecCommand".to_string();
                     args_owned = serde_json::json!({"cmd": crate::openai::tools::js_in_cmd_error(&path_msg)}).to_string();
+                } else if let Some(shell_msg) = crate::openai::tools::guard_linux_shell_on_windows(&emitted_name, &args_owned) {
+                    tracing::warn!(code = "linux_shell_on_windows_gateway_blocked", tool = %emitted_name, "Blocking Linux-shell tool call on Windows node");
+                    emitted_name = "ExecCommand".to_string();
+                    args_owned = serde_json::json!({"cmd": crate::openai::tools::js_in_cmd_error(&shell_msg)}).to_string();
                 }
                 let args = args_owned.as_str();
                 warn_windows_path_on_non_windows_gateway(&emitted_name, args);
