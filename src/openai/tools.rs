@@ -811,7 +811,12 @@ pub fn js_in_cmd_error(msg: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     #[cfg(windows)]
-    { return format!("cmd /C echo {}& exit /b 1", safe); }
+    // Quote the whole cmd payload: AionUI ExecCommand runs via PowerShell on
+    // Windows, where a bare `&` is a parser error (AmpersandNotAllowed).
+    // Inside double quotes cmd.exe still sees `echo ... & exit /b 1`, and
+    // `safe` contains no quotes/%/! (sanitized above), so this is safe in
+    // both PowerShell and cmd.exe.
+    { return format!("cmd /C \"echo {} & exit /b 1\"", safe); }
     #[cfg(not(windows))]
     { format!("sh -c 'echo {}; exit 1'", safe) }
 }
@@ -1552,6 +1557,17 @@ mod unalias_tests {
         assert!(got.contains("AGENTGATE_INVALID_CODEMODE"));
         assert!(got.contains("run_command"));
         assert!(got.contains("exit"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn js_in_cmd_error_windows_quoted_for_powershell() {
+        // PowerShell (AionUI ExecCommand) rejects a bare `&`; the cmd payload
+        // must be double-quoted so PowerShell passes it through literally.
+        let got = crate::openai::tools::js_in_cmd_error("AGENTGATE_INVALID_CODEMODE: test & more");
+        assert!(got.starts_with("cmd /C \"echo "), "got: {got}");
+        assert!(got.ends_with("& exit /b 1\""), "got: {got}");
+        assert!(got.contains("AGENTGATE_INVALID_CODEMODE"));
     }
 
     #[test]

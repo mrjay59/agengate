@@ -1539,6 +1539,106 @@ pub(crate) fn is_genuine_user_instruction(content: Option<&str>) -> bool {
     true
 }
 
+/// Build the message slice handed to the CLI renderer.
+///
+/// Resumed CLI sessions normally receive only the delta after the last
+/// Assistant message (the CLI already holds prior context). Two failure
+/// modes made the model redo older prompts instead of the newest one:
+///
+/// 1. **Interrupted turn**: the client aborted a turn and sent a new prompt,
+///    so the delta contains two genuine user instructions with no Assistant
+///    reply between them. The older (unanswered) prompt is superseded by the
+///    newest one and is dropped, with an explicit system note.
+/// 2. **Stale resumed session** (model switch back/forth): the CLI session
+///    for this model last processed the conversation several prompts ago.
+///    The delta is widened to include up to two previous answered exchanges
+///    so the stale session still sees recent context.
+///
+/// Answered user prompts (Assistant reply between them) are always kept.
+pub(crate) fn cli_render_messages(
+    messages: &[crate::types::ChatMessage],
+    resumed_cli: bool,
+) -> Vec<crate::types::ChatMessage> {
+    use crate::types::MessageRole;
+    let last_assistant = messages
+        .iter()
+        .rposition(|m| matches!(m.role, MessageRole::Assistant));
+    let mut start = 0usize;
+    if resumed_cli {
+        let delta_start = match last_assistant {
+            Some(idx) if idx + 1 < messages.len() => idx + 1,
+            _ => 0,
+        };
+        start = delta_start;
+        // Only widen when the delta carries a new genuine user instruction;
+        // a pure tool-result continuation keeps the narrow delta.
+        let delta_has_new_user = messages[delta_start..].iter().any(|m| {
+            matches!(m.role, MessageRole::User)
+                && is_genuine_user_instruction(m.content.as_deref())
+        });
+        if delta_has_new_user {
+            if let Some(la) = last_assistant {
+                let mut cur = la;
+                for _ in 0..2 {
+                    match messages[..cur].iter().rposition(|m| {
+                        matches!(m.role, MessageRole::User)
+                            && is_genuine_user_instruction(m.content.as_deref())
+                    }) {
+                        Some(u) => {
+                            start = u;
+                            if u == 0 {
+                                break;
+                            }
+                            cur = u;
+                        }
+                        None => break,
+                    }
+                }
+                // Bound widening to at most 24 messages before the delta.
+                let floor = delta_start.saturating_sub(24);
+                if start < floor {
+                    start = floor;
+                }
+            }
+        }
+    }
+    let slice = &messages[start..];
+    // Drop superseded genuine user prompts: a genuine user instruction that
+    // is followed by another genuine user instruction before any Assistant
+    // reply was interrupted (its turn never completed) and is superseded by
+    // the newest prompt.
+    let genuine_positions: Vec<usize> = slice
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            matches!(m.role, MessageRole::User)
+                && is_genuine_user_instruction(m.content.as_deref())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut drop_idx: Vec<usize> = Vec::new();
+    for w in genuine_positions.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let assistant_between = slice[a + 1..b]
+            .iter()
+            .any(|m| matches!(m.role, MessageRole::Assistant));
+        if !assistant_between {
+            drop_idx.push(a);
+        }
+    }
+    let dropped_any = !drop_idx.is_empty();
+    let mut out: Vec<crate::types::ChatMessage> = slice
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !drop_idx.contains(i))
+        .map(|(_, m)| m.clone())
+        .collect();
+    if dropped_any {
+        out.insert(0, crate::types::ChatMessage::text("system", "[system] Note: one or more earlier user prompts in this conversation were interrupted before completion and are superseded by the latest user instruction. Work on the latest user instruction only; do not resume superseded prompts."));
+    }
+    out
+}
+
 /// Compact `[recent actions before window]` block: the last tool executions
 /// from the dropped prefix (name + argument preview + short result preview),
 /// so the model can see which steps are already done instead of restarting
@@ -2354,10 +2454,10 @@ impl BridgeCliProvider {
             let n = name.to_ascii_lowercase();
             let tail = Self::normalize_tool_match_name(&n);
             matches!(n.as_str(),
-                "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|"execute"|
+                "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|
                 "skill_local"|"check_mcp_local"|"list_dir"|"list_files"
             ) || matches!(tail.as_str(),
-                "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|"execute"|
+                "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|
                 "skill_local"|"check_mcp_local"|"list_dir"|"list_files"
             )
         };
@@ -2451,7 +2551,7 @@ impl BridgeCliProvider {
             }
         }
 
-        let rendered: Vec<crate::bridge::ToolSchema> = tools
+        let mut rendered: Vec<crate::bridge::ToolSchema> = tools
             .iter()
             .enumerate()
             .map(|(index, t)| {
@@ -2475,6 +2575,18 @@ impl BridgeCliProvider {
                 normalize_schema(&schema, profile)
             })
             .collect();
+
+        // CodeMode `execute` must never be injected into a CLI bridge: it makes
+        // the model emit JS (`execute.code`) instead of calling the client's
+        // real tools. Drop it (plain or namespaced tail) from the catalog.
+        let before_len = rendered.len();
+        rendered.retain(|s| {
+            let tail = s.name.rsplit("__").next().unwrap_or(&s.name);
+            !tail.eq_ignore_ascii_case("execute")
+        });
+        if rendered.len() != before_len {
+            tracing::debug!(event = "bridge.execute_tool_filtered", provider = %self.id, filtered = before_len - rendered.len(), "Filtered CodeMode execute tool from CLI bridge injection");
+        }
 
         if let Ok(mut cache) = self.tool_schema_cache.lock() {
             if cache.len() >= 32 {
@@ -2865,24 +2977,17 @@ impl CliProvider for BridgeCliProvider {
         // Token Saver: when resuming an existing CLI session (keep-alive reuse or
         // --session resume), send only the delta tail after the last assistant
         // message. The CLI already holds prior context; full replay wastes tokens.
-        let render_messages: &[crate::types::ChatMessage] = if resumed_cli {
-            let last_assistant = request.messages.iter().rposition(|m| matches!(m.role, crate::types::MessageRole::Assistant));
-            match last_assistant {
-                Some(idx) if idx + 1 < request.messages.len() => &request.messages[idx + 1..],
-                _ => &request.messages,
-            }
-        } else {
-            &request.messages
-        };
+        let render_messages = cli_render_messages(&request.messages, resumed_cli);
         let mut user_message = render_conversation(
-            render_messages,
+            &render_messages,
             Some(self.max_prompt_chars),
             Some(self.max_result_bytes),
             if resumed_cli { Some(self.max_history_messages) } else { None }, // ponytail: fresh spawn replay full history for context; token cost increase on fresh spawns, but fresh spawns will be rare after 0.3.79/0.3.80 deploy
         );
         if resumed_cli && user_message.trim().is_empty() {
+            let full = cli_render_messages(&request.messages, false);
             user_message = render_conversation(
-                &request.messages,
+                &full,
                 Some(self.max_prompt_chars),
                 Some(self.max_result_bytes),
                 Some(self.max_history_messages),
@@ -3291,24 +3396,17 @@ impl CliProvider for BridgeCliProvider {
         // Token Saver: when resuming an existing CLI session (keep-alive reuse or
         // --session resume), send only the delta tail after the last assistant
         // message. The CLI already holds prior context; full replay wastes tokens.
-        let render_messages: &[crate::types::ChatMessage] = if resumed_cli {
-            let last_assistant = request.messages.iter().rposition(|m| matches!(m.role, crate::types::MessageRole::Assistant));
-            match last_assistant {
-                Some(idx) if idx + 1 < request.messages.len() => &request.messages[idx + 1..],
-                _ => &request.messages,
-            }
-        } else {
-            &request.messages
-        };
+        let render_messages = cli_render_messages(&request.messages, resumed_cli);
         let mut user_message = render_conversation(
-            render_messages,
+            &render_messages,
             Some(self.max_prompt_chars),
             Some(self.max_result_bytes),
             if resumed_cli { Some(self.max_history_messages) } else { None }, // ponytail: fresh spawn replay full history for context; token cost increase on fresh spawns, but fresh spawns will be rare after 0.3.79/0.3.80 deploy
         );
         if resumed_cli && user_message.trim().is_empty() {
+            let full = cli_render_messages(&request.messages, false);
             user_message = render_conversation(
-                &request.messages,
+                &full,
                 Some(self.max_prompt_chars),
                 Some(self.max_result_bytes),
                 Some(self.max_history_messages),
@@ -3949,5 +4047,68 @@ mod tool_priority_tests {
         let out = BridgeCliProvider::prioritize_tool_schemas(schemas, &[], &["gamma".to_string()], "");
         let names: Vec<String> = out.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names[0], "gamma");
+    }
+
+    fn msg(role: &str, text: &str) -> crate::types::ChatMessage {
+        crate::types::ChatMessage::text(role, text)
+    }
+
+    fn texts(msgs: &[crate::types::ChatMessage]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| m.content.clone())
+            .collect()
+    }
+
+    #[test]
+    fn cli_render_drops_superseded_unanswered_user_prompt() {
+        // Interrupted turn: P2 never got an Assistant reply before P3 arrived.
+        let msgs = vec![
+            msg("user", "P1"),
+            msg("assistant", "A1"),
+            msg("user", "P2-interrupted"),
+            msg("user", "P3-latest"),
+        ];
+        let out = cli_render_messages(&msgs, false);
+        let joined = texts(&out).join("\n");
+        assert!(joined.contains("P3-latest"), "latest kept: {joined}");
+        assert!(!joined.contains("P2-interrupted"), "superseded dropped: {joined}");
+        assert!(joined.contains("superseded"), "marker present: {joined}");
+        // Answered P1 kept.
+        assert!(joined.contains("P1"));
+    }
+
+    #[test]
+    fn cli_render_resumed_widens_to_previous_exchanges() {
+        // Model switch-back: resumed CLI session last saw P1; client history
+        // has moved on. Delta widening must re-include answered exchanges.
+        let msgs = vec![
+            msg("user", "P1"),
+            msg("assistant", "A1"),
+            msg("user", "P2"),
+            msg("assistant", "A2"),
+            msg("user", "P3-latest"),
+        ];
+        let out = cli_render_messages(&msgs, true);
+        let joined = texts(&out).join("\n");
+        assert!(joined.contains("P1"), "widened P1: {joined}");
+        assert!(joined.contains("P2"), "widened P2: {joined}");
+        assert!(joined.contains("A2"), "widened A2: {joined}");
+        assert!(joined.contains("P3-latest"), "delta P3: {joined}");
+        // Answered prompts are not superseded: no marker.
+        assert!(!joined.contains("superseded"));
+    }
+
+    #[test]
+    fn cli_render_resumed_tool_continuation_keeps_narrow_delta() {
+        // Pure tool continuation: no new genuine user in delta -> no widening.
+        let msgs = vec![
+            msg("user", "P1"),
+            msg("assistant", "A1"),
+            msg("tool", "{\"ok\":true}"),
+        ];
+        let out = cli_render_messages(&msgs, true);
+        let joined = texts(&out).join("\n");
+        assert!(joined.contains("\"ok\":true"), "tool result kept: {joined}");
+        assert!(!joined.contains("P1"), "no widening on tool continuation: {joined}");
     }
 }

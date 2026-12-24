@@ -924,17 +924,27 @@ impl OpenCodeSession {
             }
         });
 
-        // Merge tool disable config if not empty (selective/strict modes)
+        // Merge tool disable config (selective/strict modes).
         // FIX-FREELIMIT-01: Skip verbose permission block when minimal_free_model
         // to avoid triggering provider.free-limit on free models (beam-free etc.)
-        if !tool_disable.is_null() && !tool_disable.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-            if let Some(obj) = config.as_object_mut() {
-                if let Some(tools_obj) = tool_disable.get("tools") {
-                    obj.insert("tools".to_string(), tools_obj.clone());
+        // CodeMode `execute` is always disabled in the bridge (any isolation
+        // mode): the model must call the client's real tools directly instead
+        // of emitting `execute.code` JS.
+        {
+            let mut tools_map = serde_json::Map::new();
+            if let Some(tools_obj) = tool_disable.get("tools").and_then(|v| v.as_object()) {
+                for (k, v) in tools_obj {
+                    tools_map.insert(k.clone(), v.clone());
                 }
+            }
+            tools_map.insert("execute".to_string(), serde_json::Value::Bool(false));
+            if let Some(obj) = config.as_object_mut() {
+                obj.insert("tools".to_string(), serde_json::Value::Object(tools_map));
                 if !isolation_config.minimal_free_model {
-                    if let Some(perm_obj) = tool_disable.get("permission") {
-                        obj.insert("permission".to_string(), perm_obj.clone());
+                    if let Some(perm_obj) = tool_disable.get("permission").and_then(|v| v.as_object()) {
+                        let mut perm = perm_obj.clone();
+                        perm.insert("execute".to_string(), serde_json::Value::String("deny".to_string()));
+                        obj.insert("permission".to_string(), serde_json::Value::Object(perm));
                     }
                 }
             }
