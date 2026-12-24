@@ -2100,8 +2100,10 @@ async fn bridge_mcp(
             }
 
             // Fail-closed (spec §13.1): tool harus ada di whitelist session ini.
-            // Bila tidak -> 503 `tool_isolation_unavailable` (tidak pernah hold/execute).
-            if !session.tools.iter().any(|t| t.name == normalized_name) {
+            // Allow tools from injected list OR full catalog (dynamic catalog support).
+            let in_injected = session.tools.iter().any(|t| t.name == normalized_name);
+            let in_catalog = session.full_catalog.iter().any(|t| t.name == normalized_name);
+            if !(in_injected || in_catalog) {
                 info!(event = "guard.violation", session = %session.session_id, observed_tool = %name, normalized = %normalized_name);
                 crate::metrics::init_metrics().record_guard_violation();
                 return (
@@ -2115,6 +2117,7 @@ async fn bridge_mcp(
                     })),
                 ).into_response();
             }
+            registry.bridge.record_tool_use(&session.session_id, &normalized_name).await;
             // Preflight isolation check (spec §13.2): verify guard is active for this bridge provider.
             if let Err(e) = registry.bridge.preflight_isolation_check(&normalized_name, &session.tools) {
                 info!(event = "guard.violation", session = %session.session_id, observed_tool = %name, normalized = %normalized_name, reason = %e);
@@ -2156,6 +2159,44 @@ async fn bridge_mcp(
                 let result = crate::bridge::execute_builtin_tool(&normalized_name, &args).await;
                 let resp = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
                 return Json(resp).into_response();
+            }
+
+            // Dynamic catalog meta-tools: search full catalog / call any catalog tool.
+            if normalized_name == "agentgate_search_tools" {
+                let args = params.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).min(100) as usize;
+                let results = registry.bridge.search_session_tools(&session.session_id, query, limit).await;
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "content": [{ "type": "text", "text": serde_json::to_string(&serde_json::json!({"count": results.len(), "tools": results})).unwrap_or_else(|_| "{}".to_string()) }], "isError": false }
+                });
+                return Json(resp).into_response();
+            }
+            if normalized_name == "agentgate_call_tool" {
+                let args = params.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                let target_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let target_args = args.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                if target_name.is_empty() {
+                    return Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"agentgate_call_tool: missing 'name'"}],"isError":true}})).into_response();
+                }
+                let catalog = registry.bridge.get_full_catalog(&session.session_id).await;
+                let normalized_target = crate::bridge::BridgeServer::normalize_tool_name(&target_name, &catalog);
+                if !catalog.iter().any(|t| t.name == normalized_target) {
+                    let resp = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":format!("agentgate_call_tool: tool not in session catalog: {}", target_name)}],"isError":true}});
+                    return Json(resp).into_response();
+                }
+                registry.bridge.record_tool_use(&session.session_id, &normalized_target).await;
+                let mcp_id = id.as_ref().map(|v| v.to_string()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                info!(event = "bridge.call_held.proxy", mcp_req_id = %mcp_id, session = %session.session_id, tool = %normalized_target, via = "agentgate_call_tool");
+                let hold_start = Instant::now();
+                let tool_call_id = crate::openai::TOOL_CALL_ID_GENERATOR.lock().unwrap_or_else(|e| e.into_inner()).generate();
+                registry.bridge.emit_tool_call_event(&session.session_id, serde_json::json!({"type":"tool_calls","calls":[{"id":tool_call_id.clone(),"type":"function","function":{"name":normalized_target.clone(),"arguments": target_args.to_string()}}]}));
+                let res_json = match registry.bridge.hold_tool_call(mcp_id.clone(), session.session_id.clone(), None, Some(tool_call_id), normalized_target.clone(), registry.bridge_config.call_ttl_secs).await {
+                    Ok(res) => { crate::metrics::init_metrics().observe_tool_wait(hold_start.elapsed().as_millis() as u64); serde_json::json!({"content":[{"type":"text","text":res.content.to_string()}],"isError":res.is_error}) }
+                    Err(e) => { let e_str = e.to_string(); serde_json::json!({"content":[{"type":"text","text":e_str}],"isError":true}) }
+                };
+                return Json(serde_json::json!({"jsonrpc":"2.0","id":id,"result":res_json})).into_response();
             }
 
             let mcp_id = id.as_ref().map(|v| v.to_string()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());

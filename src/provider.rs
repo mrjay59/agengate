@@ -2229,11 +2229,20 @@ impl BridgeCliProvider {
         &self,
         tools: Vec<crate::bridge::ToolSchema>,
     ) -> Option<(String, String)> {
+        self.register_session_with_catalog(tools.clone(), tools).await
+    }
+
+    pub async fn register_session_with_catalog(
+        &self,
+        tools: Vec<crate::bridge::ToolSchema>,
+        full_catalog: Vec<crate::bridge::ToolSchema>,
+    ) -> Option<(String, String)> {
         match &self.bridge {
             Some(bridge) => {
                 let n_tools = tools.len();
-                let (id, token) = bridge.create_session(tools, None).await;
-                tracing::info!(event = "bridge.tools_list", session = %id, n_tools = n_tools, provider = %self.id);
+                let n_catalog = full_catalog.len();
+                let (id, token) = bridge.create_session_with_catalog(tools, full_catalog, None).await;
+                tracing::info!(event = "bridge.tools_list", session = %id, n_tools = n_tools, n_catalog = n_catalog, provider = %self.id);
                 Some((id, token))
             }
             None => None,
@@ -2323,35 +2332,79 @@ impl BridgeCliProvider {
     /// Build the MCP tool schemas for this request.
     /// Applies OpenAI-safe name aliasing, `$ref` inlining, and schema
     /// normalization (spec §8) before the schemas are handed to the bridge.
+    fn normalize_tool_match_name(name: &str) -> String {
+        let n = name.to_ascii_lowercase();
+        // mcp__server__tool -> tool (also keep original for matching)
+        if let Some(pos) = n.rfind("__") {
+            return n[pos+2..].to_string();
+        }
+        n
+    }
+
     fn prioritize_tool_schemas(
         schemas: Vec<crate::bridge::ToolSchema>,
         prefixes: &[String],
+        recent_used: &[String],
+        hint_text: &str,
     ) -> Vec<crate::bridge::ToolSchema> {
         if schemas.len() <= 1 {
             return schemas;
         }
         let is_core = |name: &str| {
             let n = name.to_ascii_lowercase();
+            let tail = Self::normalize_tool_match_name(&n);
             matches!(n.as_str(),
+                "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|"execute"|
+                "skill_local"|"check_mcp_local"|"list_dir"|"list_files"
+            ) || matches!(tail.as_str(),
                 "read"|"write"|"edit"|"execcommand"|"grep"|"glob"|"bash"|"shell"|"execute"|
                 "skill_local"|"check_mcp_local"|"list_dir"|"list_files"
             )
         };
-        let mut core: Vec<crate::bridge::ToolSchema> = Vec::with_capacity(schemas.len());
-        let mut priority: Vec<crate::bridge::ToolSchema> = Vec::with_capacity(schemas.len());
-        let mut rest: Vec<crate::bridge::ToolSchema> = Vec::with_capacity(schemas.len());
-        for schema in schemas {
-            if is_core(&schema.name) {
-                core.push(schema);
-            } else if prefixes.iter().any(|p| !p.is_empty() && schema.name.starts_with(p.as_str())) {
-                priority.push(schema);
-            } else {
-                rest.push(schema);
+        let hint = hint_text.to_lowercase();
+        let hint_tokens: Vec<String> = hint
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 3)
+            .map(|t| t.to_string())
+            .collect();
+        let recent_lc: Vec<String> = recent_used.iter().map(|s| s.to_lowercase()).collect();
+        let mut scored: Vec<(i32, usize, crate::bridge::ToolSchema)> = Vec::with_capacity(schemas.len());
+        for (idx, schema) in schemas.into_iter().enumerate() {
+            let name_l = schema.name.to_lowercase();
+            let tail = Self::normalize_tool_match_name(&name_l);
+            let mut score = 0i32;
+            if is_core(&name_l) { score += 1000; }
+            // recent-used boost (strong)
+            if recent_lc.iter().any(|r| r == &name_l || r == &tail) { score += 500; }
+            else if recent_lc.iter().any(|r| name_l.contains(r) || r.contains(&name_l)) { score += 200; }
+            // configured prefix boost (static fallback)
+            for (pi, p) in prefixes.iter().enumerate() {
+                let p = p.to_lowercase();
+                if p.is_empty() { continue; }
+                if name_l.starts_with(&p) || tail.starts_with(&p) || name_l.contains(&p) {
+                    // earlier prefixes slightly stronger
+                    score += 120 - (pi as i32).min(60);
+                    break;
+                }
             }
+            // dynamic hint/context boost
+            if !hint.is_empty() {
+                if hint.contains(&name_l) || hint.contains(&tail) { score += 120; }
+                for tok in &hint_tokens {
+                    if tok == &tail || tok == &name_l { score += 60; }
+                    else if tail.contains(tok) || name_l.contains(tok) { score += 20; }
+                    // category hints
+                    if (tok == "vps" || tok == "ssh" || tok == "node" || tok == "deploy" || tok == "service") && (name_l.contains("vps") || name_l.contains("run_command") || name_l.contains("check_status") || name_l.contains("list_nodes") || name_l.contains("system_info") || name_l.contains("service_mgmt")) { score += 40; }
+                    if (tok == "team" || tok == "teammate" || tok == "agent") && (name_l.contains("team") || name_l.starts_with("mcp__aionui-team__") || name_l.starts_with("mcp__team__")) { score += 40; }
+                }
+            }
+            // small built-in utility boost
+            if name_l.contains("search_tools") || name_l.contains("call_tool") { score += 900; }
+            scored.push((score, idx, schema));
         }
-        core.extend(priority);
-        core.extend(rest);
-        core
+        // stable sort: score desc, then original index
+        scored.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_,_,s)| s).collect()
     }
 
     fn tool_names_preview(tools: &[crate::bridge::ToolSchema], max: usize) -> String {
@@ -2664,10 +2717,10 @@ impl CliProvider for BridgeCliProvider {
             if include_builtins {
                 tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
             } else {
-                // Always expose the two cheap local discovery tools even for free
-                // models: without them the agent cannot enumerate local skills/MCP.
+                // Always expose cheap local discovery tools even for free/minimal mode.
+                // Also expose dynamic catalog meta-tools so missing tools can still be found/called.
                 for t in crate::bridge::agentgate_builtin_tools() {
-                    if t.name == "skill_local" || t.name == "check_mcp_local" || t.name == "glob" {
+                    if matches!(t.name.as_str(), "skill_local" | "check_mcp_local" | "glob" | "agentgate_search_tools" | "agentgate_call_tool") {
                         if !tool_schemas.iter().any(|x| x.name == t.name) {
                             tool_schemas.push(t);
                         }
@@ -2677,7 +2730,9 @@ impl CliProvider for BridgeCliProvider {
             // Floor: keep room for core file tools + team tools so opencode-cli doesn't fall back to node-local builtins.
             let max_inject = if is_free_model { self.limits.max_inject.max(24) } else { self.limits.max_tools.max(64) };
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
-            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes);
+            let hint_text = request.messages.iter().rev().find(|m| m.role == crate::types::MessageRole::User).map(|m| format!("{:?}", m.content)).unwrap_or_default();
+            let full_catalog_for_session = tool_schemas.clone();
+            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes, &[], &hint_text);
             let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas_for_bridge: Vec<_> = if tool_schemas.len() > max_inject {
                 let truncated = tool_schemas[..max_inject].to_vec();
@@ -2706,11 +2761,9 @@ impl CliProvider for BridgeCliProvider {
                 );
                 tool_schemas
             };
-            // FIX-SESSION-TOOLS: register the same truncated list that is handed
-            // to the shim/config; registering the full 91-tool list made
-            // preflight see client tools like `Read` and (before the name fix)
-            // reject every tool call.
-            let (mcp_session_id, session_token) = match self.register_session(tool_schemas_for_bridge.clone()).await {
+            // Register truncated list for shim exposure, but keep full catalog for
+            // dynamic search/call (so tools beyond cap are still discoverable/callable).
+            let (mcp_session_id, session_token) = match self.register_session_with_catalog(tool_schemas_for_bridge.clone(), full_catalog_for_session.clone()).await {
                 Some((id, token)) => (Some(id), Some(token)),
                 None => (None, None),
             };
@@ -3090,10 +3143,10 @@ impl CliProvider for BridgeCliProvider {
             if include_builtins {
                 tool_schemas.extend(crate::bridge::agentgate_builtin_tools());
             } else {
-                // Always expose the two cheap local discovery tools even for free
-                // models: without them the agent cannot enumerate local skills/MCP.
+                // Always expose cheap local discovery tools even for free/minimal mode.
+                // Also expose dynamic catalog meta-tools so missing tools can still be found/called.
                 for t in crate::bridge::agentgate_builtin_tools() {
-                    if t.name == "skill_local" || t.name == "check_mcp_local" || t.name == "glob" {
+                    if matches!(t.name.as_str(), "skill_local" | "check_mcp_local" | "glob" | "agentgate_search_tools" | "agentgate_call_tool") {
                         if !tool_schemas.iter().any(|x| x.name == t.name) {
                             tool_schemas.push(t);
                         }
@@ -3103,7 +3156,9 @@ impl CliProvider for BridgeCliProvider {
             // Floor: keep room for core file tools + team tools so opencode-cli doesn't fall back to node-local builtins.
             let max_inject = if is_free_model { self.limits.max_inject.max(24) } else { self.limits.max_tools.max(64) };
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
-            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes);
+            let hint_text = request.messages.iter().rev().find(|m| m.role == crate::types::MessageRole::User).map(|m| format!("{:?}", m.content)).unwrap_or_default();
+            let full_catalog_for_session = tool_schemas.clone();
+            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes, &[], &hint_text);
             let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas_for_bridge: Vec<_> = if tool_schemas.len() > max_inject {
                 let truncated = tool_schemas[..max_inject].to_vec();
@@ -3132,11 +3187,9 @@ impl CliProvider for BridgeCliProvider {
                 );
                 tool_schemas
             };
-            // FIX-SESSION-TOOLS: register the same truncated list that is handed
-            // to the shim/config; registering the full 91-tool list made
-            // preflight see client tools like `Read` and (before the name fix)
-            // reject every tool call.
-            let (mcp_session_id, session_token) = match self.register_session(tool_schemas_for_bridge.clone()).await {
+            // Register truncated list for shim exposure, but keep full catalog for
+            // dynamic search/call (so tools beyond cap are still discoverable/callable).
+            let (mcp_session_id, session_token) = match self.register_session_with_catalog(tool_schemas_for_bridge.clone(), full_catalog_for_session.clone()).await {
                 Some((id, token)) => (Some(id), Some(token)),
                 None => (None, None),
             };
@@ -3852,5 +3905,49 @@ mod token_saver_tests {
             p.stored_opencode_session_for_model("sess_cap_0", "model-b").await,
             Some("ses_b".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_priority_tests {
+    use super::*;
+    use crate::bridge::ToolSchema;
+
+    fn ts(name: &str) -> ToolSchema {
+        ToolSchema { name: name.to_string(), description: name.to_string(), parameters: serde_json::json!({"type":"object"}), provider: "p".into(), workspace: "w".into() }
+    }
+
+    #[test]
+    fn prioritizes_namespaced_vps_and_team_tools() {
+        let schemas = vec![
+            ts("mcp__browser__click"),
+            ts("mcp__vps-mcp__run_command"),
+            ts("mcp__aionui-team__team_members"),
+            ts("random_tool"),
+            ts("Read"),
+        ];
+        let prefixes = vec!["team_".into(), "vps-mcp".into(), "run_command".into()];
+        let out = BridgeCliProvider::prioritize_tool_schemas(schemas, &prefixes, &[], "tolong cek node vps");
+        let names: Vec<String> = out.iter().map(|t| t.name.clone()).collect();
+        // core first
+        assert_eq!(names[0], "Read");
+        // vps/team namespaced should be ahead of unrelated
+        let pos_vps = names.iter().position(|n| n == "mcp__vps-mcp__run_command").unwrap();
+        let pos_team = names.iter().position(|n| n == "mcp__aionui-team__team_members").unwrap();
+        let pos_rand = names.iter().position(|n| n == "random_tool").unwrap();
+        assert!(pos_vps < pos_rand);
+        assert!(pos_team < pos_rand);
+    }
+
+    #[test]
+    fn recent_used_boosts_tool() {
+        let schemas = vec![
+            ts("alpha"),
+            ts("beta"),
+            ts("gamma"),
+        ];
+        let out = BridgeCliProvider::prioritize_tool_schemas(schemas, &[], &["gamma".to_string()], "");
+        let names: Vec<String> = out.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names[0], "gamma");
     }
 }

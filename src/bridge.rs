@@ -151,6 +151,11 @@ pub struct BridgeSession {
     pub token: String,
     pub run_id: Option<String>,
     pub tools: Vec<ToolSchema>,
+    /// Full tool catalog for this session (before truncation). Used for dynamic
+    /// search/call and to avoid losing tools when only a subset is injected.
+    pub full_catalog: Vec<ToolSchema>,
+    /// Recently used tool names (most recent last), used as dynamic priority signal.
+    pub recent_used: Vec<String>,
     pub created_at: std::time::Instant,
     pub isolation_active: bool,
 }
@@ -426,6 +431,10 @@ impl BridgeServer {
     // (Reconciled) ParkedSessionStore removed: use Run linkage (PR-S1) + pending_calls/provider_sessions (S2/P0-1b).
 
     pub async fn create_session(&self, tools: Vec<ToolSchema>, run_id: Option<String>) -> (String, String) {
+        self.create_session_with_catalog(tools.clone(), tools, run_id).await
+    }
+
+    pub async fn create_session_with_catalog(&self, tools: Vec<ToolSchema>, full_catalog: Vec<ToolSchema>, run_id: Option<String>) -> (String, String) {
         let session_id = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string().replace("-", "");
         let session = BridgeSession {
@@ -433,11 +442,62 @@ impl BridgeServer {
             token: token.clone(),
             run_id,
             tools,
+            full_catalog,
+            recent_used: Vec::new(),
             created_at: std::time::Instant::now(),
             isolation_active: true,
         };
         self.sessions.write().await.insert(session_id.clone(), session);
         (session_id, token)
+    }
+
+    pub async fn record_tool_use(&self, session_id: &str, tool_name: &str) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(s) = sessions.get_mut(session_id) {
+            s.recent_used.retain(|n| n != tool_name);
+            s.recent_used.push(tool_name.to_string());
+            if s.recent_used.len() > 64 {
+                let drop_n = s.recent_used.len() - 64;
+                s.recent_used.drain(0..drop_n);
+            }
+        }
+    }
+
+    pub async fn search_session_tools(&self, session_id: &str, query: &str, limit: usize) -> Vec<serde_json::Value> {
+        let sessions = self.sessions.read().await;
+        let Some(s) = sessions.get(session_id) else { return Vec::new(); };
+        let q = query.trim().to_lowercase();
+        let mut out: Vec<(i32, serde_json::Value)> = Vec::new();
+        for t in &s.full_catalog {
+            let name_l = t.name.to_lowercase();
+            let desc_l = t.description.to_lowercase();
+            let mut score = 0i32;
+            if q.is_empty() { score = 1; }
+            else {
+                if name_l == q { score += 100; }
+                if name_l.contains(&q) { score += 40; }
+                if desc_l.contains(&q) { score += 10; }
+                // token match
+                for tok in q.split_whitespace().filter(|x| !x.is_empty()) {
+                    if name_l.contains(tok) { score += 8; }
+                    if desc_l.contains(tok) { score += 2; }
+                }
+            }
+            if score > 0 {
+                out.push((score, serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })));
+            }
+        }
+        out.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
+        out.into_iter().take(limit.max(1)).map(|(_,v)| v).collect()
+    }
+
+    pub async fn get_full_catalog(&self, session_id: &str) -> Vec<ToolSchema> {
+        let sessions = self.sessions.read().await;
+        sessions.get(session_id).map(|s| s.full_catalog.clone()).unwrap_or_default()
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<BridgeSession> {
@@ -2040,6 +2100,34 @@ pub fn agentgate_builtin_tools() -> Vec<ToolSchema> {
                     }
                 },
                 "required": []
+            }),
+            provider: "agentgate".to_string(),
+            workspace: "default".to_string(),
+        },
+        ToolSchema {
+            name: "agentgate_search_tools".to_string(),
+            description: "Search the full tool catalog available in this agentgate session (including tools not injected into the current MCP list). Use this when a needed tool is missing from the visible tool list. Returns matching tool names, descriptions, and input schemas.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (tool name/keyword, e.g. vps, team, browser, deploy)" },
+                    "limit": { "type": "integer", "description": "Max results (default 20, max 100)" }
+                },
+                "required": ["query"]
+            }),
+            provider: "agentgate".to_string(),
+            workspace: "default".to_string(),
+        },
+        ToolSchema {
+            name: "agentgate_call_tool".to_string(),
+            description: "Call any tool from the full agentgate session catalog by name, even if it was not injected into the visible MCP tool list. Use after agentgate_search_tools. Arguments are forwarded to the target tool.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Target tool name from the catalog" },
+                    "arguments": { "type": "object", "description": "Arguments object for the target tool" }
+                },
+                "required": ["name", "arguments"]
             }),
             provider: "agentgate".to_string(),
             workspace: "default".to_string(),
