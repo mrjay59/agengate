@@ -374,6 +374,14 @@ pub struct BridgeConfig {
     /// to opencode/9router/free-forever to avoid provider.free-limit churn.
     #[serde(default = "default_true")]
     pub reroute_free_models: bool,
+    /// Model to use as post-error quota/unavailable failover target.
+    /// Empty string disables failover. Default keeps legacy 9router/free-forever fallback.
+    #[serde(default = "default_bridge_quota_failover_model")]
+    pub quota_failover_model: String,
+    /// Allow post-error failover on `model unavailable` / no-route errors.
+    /// Default false: unavailable/no-route often means the fallback target is also unavailable.
+    #[serde(default)]
+    pub quota_failover_on_unavailable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -433,11 +441,14 @@ impl Default for BridgeConfig {
             allow_client_mcp: false,
             emit_unregistered_tools: false,
             reroute_free_models: false,
+            quota_failover_model: default_bridge_quota_failover_model(),
+            quota_failover_on_unavailable: false,
         }
     }
 }
 
 fn default_true() -> bool { true }
+fn default_bridge_quota_failover_model() -> String { "opencode/9router/free-forever".to_string() }
 fn default_bridge_host() -> String { "127.0.0.1".to_string() }
 fn default_600() -> u64 { 600 }
 fn default_1800() -> u64 { 1800 }
@@ -1149,6 +1160,10 @@ allow_client_mcp = true
 # Preemptively reroute opencode free-tier models (*-free, except 9router/free-forever)
 # to opencode/9router/free-forever to avoid provider.free-limit churn.
 reroute_free_models = false
+# Post-error failover target model. Empty string disables quota/unavailable failover.
+quota_failover_model = "opencode/9router/free-forever"
+# Allow failover on "model unavailable/no-route" errors (default false: avoids failing over to a target that is also unavailable).
+quota_failover_on_unavailable = false
 
 [bridge.isolation]
 # mode = "selective" | "strict" | "off"

@@ -2639,15 +2639,15 @@ impl ServiceRegistry {
                     // Non-master nodes: no 9router failover. Master in HTTP mode: failover is handled by master HTTP layer, not opencode CLI.
                     let is_node = self.cluster.mode_string().await == "node";
                     let http_failover = self.config.read().await.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http");
-                    if is_node || http_failover {
-                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, "skipping opencode-cli 9router failover (node or master-http mode)");
+                    let failover_model = self.bridge_config.quota_failover_model.trim().to_string();
+                    let failover_on_unavailable = self.bridge_config.quota_failover_on_unavailable;
+                    if is_node || http_failover || failover_model.is_empty() || !failover_on_unavailable {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, failover_model = %failover_model, failover_on_unavailable = failover_on_unavailable, "skipping opencode-cli failover for unavailable/no-route model");
                         return Err(AppError::ProviderError(e.clone()));
                     }
                     // FIX-UNAVAILABLE-DIRECT: all unavailable failovers go
-                    // directly to 9router/free-forever. Pool-picking could
-                    // select another dead model (flint no-route) and burn the
-                    // single failover budget, surfacing a terminal error.
-                    model = "opencode/9router/free-forever".to_string();
+                    // directly to configured failover model (default 9router/free-forever).
+                    model = failover_model;
                     request.model = model.clone();
                     // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
@@ -2660,7 +2660,7 @@ impl ServiceRegistry {
                         from_model = %from_model,
                         to_model = %model,
                         deprecated = is_deprecated,
-                        "upstream model unavailable/deprecated; failing over to another free model"
+                        "upstream model unavailable/deprecated; failing over to configured failover model"
                     );
                     continue;
                 }
@@ -2674,12 +2674,13 @@ impl ServiceRegistry {
                     // Non-master nodes: no 9router failover. Master in HTTP mode: failover is handled by master HTTP layer, not opencode CLI.
                     let is_node = self.cluster.mode_string().await == "node";
                     let http_failover = self.config.read().await.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http");
-                    if is_node || http_failover {
-                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, "skipping opencode-cli 9router failover (node or master-http mode)");
+                    let failover_model = self.bridge_config.quota_failover_model.trim().to_string();
+                    if is_node || http_failover || failover_model.is_empty() {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, failover_model = %failover_model, "skipping opencode-cli quota failover (disabled by mode/config)");
                         return Err(AppError::ProviderError(e.clone()));
                     }
-                    // Direct single failover to 9router/free-forever (no multi-hop pool retry).
-                    model = "opencode/9router/free-forever".to_string();
+                    // Direct single failover to configured model (default 9router/free-forever).
+                    model = failover_model;
                     request.model = model.clone();
                     // ponytail: force_fresh_cli_session on opencode reroute. Add when opencode run supports full resume of partial CLI context.
                 // request.agentgate_force_fresh_cli_session = true;
@@ -2691,7 +2692,7 @@ impl ServiceRegistry {
                         provider_id = %provider_id,
                         from_model = %from_model,
                         to_model = %model,
-                        "quota/free-limit on opencode model; failing over directly to 9router/free-forever (single attempt)"
+                        "quota/free-limit on opencode model; failing over to configured failover model (single attempt)"
                     );
                     crate::metrics::init_metrics().record_quota_error(&provider_id, &from_model);
                     continue;
@@ -3196,12 +3197,13 @@ impl ServiceRegistry {
                     // Non-master nodes: no 9router failover. Master in HTTP mode: failover is handled by master HTTP layer, not opencode CLI.
                     let is_node = self.cluster.mode_string().await == "node";
                     let http_failover = self.config.read().await.cluster.master.quota_failover_mode.trim().eq_ignore_ascii_case("http");
-                    if is_node || http_failover {
-                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, "skipping opencode-cli 9router failover (node or master-http mode)");
+                    let failover_model = self.bridge_config.quota_failover_model.trim().to_string();
+                    if is_node || http_failover || failover_model.is_empty() {
+                        tracing::warn!(provider_id = %provider_id, from_model = %from_model, is_node = is_node, http_failover = http_failover, failover_model = %failover_model, "skipping opencode-cli 9router failover (node/master-http/config disabled)");
                         // no reroute; fall through and return the original quota error
                     } else {
-                    // Direct single failover to 9router/free-forever (no multi-hop pool retry).
-                    model = "opencode/9router/free-forever".to_string();
+                    // Direct single failover to configured model (default 9router/free-forever).
+                    model = failover_model;
                     req_for_provider.model = model.clone();
                     // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                     // req_for_provider.agentgate_force_fresh_cli_session = true;
@@ -3213,7 +3215,7 @@ impl ServiceRegistry {
                         provider_id = %provider_id,
                         from_model = %from_model,
                         to_model = %model,
-                        "quota/free-limit on opencode model; failing over directly to 9router/free-forever (single attempt)"
+                        "quota/free-limit on opencode model; failing over to configured failover model (single attempt)"
                     );
                     crate::metrics::init_metrics().record_quota_error(provider_id, &from_model);
                     continue;
@@ -3860,6 +3862,8 @@ impl ServiceRegistry {
 
             let provider_id_owned = provider_id.to_string();
             let reroute_free_models = self.bridge_config.reroute_free_models;
+            let quota_failover_model_cfg = self.bridge_config.quota_failover_model.trim().to_string();
+            let quota_failover_on_unavailable = self.bridge_config.quota_failover_on_unavailable;
             let quota_state_clone = self.quota_state.clone();
             let quota_state_path_clone = self.quota_state_path.clone();
             // FIX-CLUSTER-MODEL-PROPAGATION: captured for stream-failover
@@ -3904,7 +3908,7 @@ impl ServiceRegistry {
                     let disabled = { quota_state_clone.read().await.is_disabled(&model_key, now) };
                     let ml = model.to_lowercase();
                     let is_free = ml.ends_with("-free") || ml == "free" || ml.contains("free-forever") || ml.contains("free_forever");
-                    if quota_failover_allowed(&req) && (disabled || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever"))) {
+                    if quota_failover_allowed(&req) && ((disabled && !quota_failover_model_cfg.is_empty()) || (reroute_free_models && is_free && !ml.contains("9router/free-forever") && !ml.contains("9router/free_forever"))) {
                         // FIX-PIN-STREAM: prefer this session's pinned effective
                         // model over both the direct free-forever jump and the
                         // free-pool LB pick, so consecutive turns stay on the
@@ -3928,8 +3932,8 @@ impl ServiceRegistry {
                             tracing::info!(event = "model.pin.preferred", session_id = %req.session_id.as_deref().unwrap_or(""), requested = %model, pinned = %pm, "using pinned effective model for session (stream)");
                             (pm, false)
                         } else if disabled {
-                            // Direct single failover to 9router/free-forever when model is disabled/quota-limited.
-                            ("opencode/9router/free-forever".to_string(), true)
+                            // Direct single failover to configured model when model is disabled/quota-limited.
+                            (quota_failover_model_cfg.clone(), true)
                         } else {
                             // FIX-LB: use the quota-aware free pool instead of a
                             // fixed alphabetical first pick.
@@ -4030,7 +4034,11 @@ impl ServiceRegistry {
                     // so the quota failover must run even when meaningful output exists.
                     // (The native path already fails over without this gate.)
                     let can_failover_quota = quota_failover_attempts < MAX_QUOTA_FAILOVERS
-                        && is_opencode_quota_failover_candidate(&provider_id, &model);
+                        && is_opencode_quota_failover_candidate(&provider_id, &model)
+                        && !quota_failover_model_cfg.is_empty();
+                    let can_failover_unavailable = can_failover
+                        && quota_failover_on_unavailable
+                        && !quota_failover_model_cfg.is_empty();
                     // FIX-INVALID-OUTPUT-FAILOVER: 9router intermittently emits
                     // non-string delta.content mid-stream; suppress it so the
                     // caller can reroute instead of breaking the client stream.
@@ -4058,7 +4066,7 @@ impl ServiceRegistry {
                                             had_output.store(true, Ordering::Relaxed);
                                         }
                                         RunEvent::Error { message, .. } => {
-                                            if can_failover && is_unavailable_error(message) {
+                                            if can_failover_unavailable && is_unavailable_error(message) {
                                                 suppressed_retry_error = Some(message.clone());
                                                 continue; // don't forward; let caller failover (unavailable)
                                             }
@@ -4231,8 +4239,13 @@ impl ServiceRegistry {
                             // FIX-LB: after disabling the exhausted model, try
                             // the remaining free pool before the hard fallback.
                             crate::gateway::lb::cooldown_after_quota(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id).await;
-                            // Direct single failover to 9router/free-forever (no multi-hop pool retry).
-                            model = "opencode/9router/free-forever".to_string();
+                            // Direct single failover to configured model (no multi-hop pool retry).
+                            let failover_model = quota_failover_model_cfg.clone();
+                            if failover_model.is_empty() {
+                                tracing::warn!(provider_id = %provider_id, from_model = %from_model, "quota failover disabled by config (quota_failover_model empty); surfacing error");
+                                break;
+                            }
+                            model = failover_model;
                             req.model = model.clone();
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;
@@ -4300,16 +4313,17 @@ impl ServiceRegistry {
                                     Self::spawn_model_disabled_notice(&cluster_notice_target, &from_model, "model_unavailable", retry_after);
                                 }
                                 crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 3600);
-                                model = "opencode/9router/free-forever".to_string();
                             } else {
                                 // Generic availability: brief LB cooldown, do NOT mark
-                                // quota-disabled, but failover directly to
-                                // free-forever (FIX-UNAVAILABLE-DIRECT: pool-picking
-                                // could select another dead model and burn the
-                                // single failover budget -> terminal error).
+                                // quota-disabled.
                                 crate::gateway::lb::cooldown(crate::gateway::DEFAULT_FREE_POOL, &from_model, &provider_id, 60);
-                                model = "opencode/9router/free-forever".to_string();
                             }
+                            let failover_model = quota_failover_model_cfg.clone();
+                            if !quota_failover_on_unavailable || failover_model.is_empty() {
+                                tracing::warn!(provider_id = %provider_id, from_model = %from_model, failover_model = %failover_model, "skipping stream failover for unavailable/no-route model (config)");
+                                break;
+                            }
+                            model = failover_model;
                             req.model = model.clone();
                             // ponytail: force_fresh_cli_session on reroute/retry. Add when opencode run supports full resume of partial CLI context.
                             // req.agentgate_force_fresh_cli_session = true;

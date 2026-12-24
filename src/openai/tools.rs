@@ -486,6 +486,92 @@ pub fn openai_name_alias(name: &str, index: usize) -> String {
     format!("{}{}", prefix, trimmed)
 }
 
+/// Unquote a JS string literal (single or double quoted). Unquoted tokens
+/// (e.g. shorthand object keys like `path`) are returned as-is.
+fn unquote_js_string_literal(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.len() < 2 { return None; }
+    let first = s.as_bytes()[0] as char;
+    if first != '"' && first != '\'' { return Some(s.to_string()); }
+    if !s.ends_with(first) { return None; }
+    let inner = &s[1..s.len() - 1];
+    if first == '\'' { return Some(inner.to_string()); }
+    // double-quoted: process escapes
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' { out.push(c); continue; }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some(other) => { out.push('\\'); out.push(other); }
+            None => { out.push('\\'); }
+        }
+    }
+    Some(out)
+}
+
+/// Coerce a JS value token (JSON, JS literal, or unquoted shorthand) to serde_json::Value.
+fn coerce_js_value_token(v: &str) -> Option<serde_json::Value> {
+    let v = v.trim();
+    if let Ok(x) = serde_json::from_str::<serde_json::Value>(v) { return Some(x); }
+    match unquote_js_string_literal(v)? {
+        s if s == "true" => return Some(serde_json::Value::Bool(true)),
+        s if s == "false" => return Some(serde_json::Value::Bool(false)),
+        s if s == "null" => return Some(serde_json::Value::Null),
+        s => return Some(serde_json::Value::String(s)),
+    }
+}
+
+/// Coerce a JS object literal `{ key: value, ... }` (unquoted keys, JS
+/// literals, single-quoted strings) into a serde_json::Value.
+/// Best-effort: parts without a `key: value` shape are skipped.
+fn coerce_js_arg_object(raw: &str) -> Option<serde_json::Value> {
+    let s = raw.trim();
+    if s.len() < 2 || !s.starts_with('{') || !s.ends_with('}') { return None; }
+    let inner = &s[1..s.len() - 1];
+    let mut obj = serde_json::Map::new();
+    // split top-level commas (respecting strings and nesting)
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth: i32 = 0;
+    let mut in_str: Option<char> = None;
+    let mut esc = false;
+    for ch in inner.chars() {
+        match in_str {
+            Some(q) => {
+                cur.push(ch);
+                if esc { esc = false; }
+                else if ch == '\\' { esc = true; }
+                else if ch == q { in_str = None; }
+            }
+            None => {
+                match ch {
+                    '"' | '\'' => { in_str = Some(ch); cur.push(ch); }
+                    '{' | '[' => { depth += 1; cur.push(ch); }
+                    '}' | ']' => { depth -= 1; cur.push(ch); }
+                    ',' if depth == 0 => { parts.push(cur.trim().to_string()); cur.clear(); }
+                    _ => cur.push(ch),
+                }
+            }
+        }
+    }
+    if !cur.trim().is_empty() { parts.push(cur.trim().to_string()); }
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() { continue; }
+        let colon = match part.find(':') { Some(c) => c, None => continue };
+        let key = unquote_js_string_literal(part[..colon].trim())?.to_string();
+        let val = coerce_js_value_token(&part[colon + 1..])?;
+        obj.insert(key, val);
+    }
+    Some(serde_json::Value::Object(obj))
+}
+
 /// Try to salvage a single MCP/tool call from JS CodeMode text.
 /// Returns (tool_name, arguments_json) when a simple single call is detected.
 pub fn salvage_js_tool_call(s: &str) -> Option<(String, String)> {
@@ -564,11 +650,16 @@ pub fn salvage_js_tool_call(s: &str) -> Option<(String, String)> {
         if args_raw.is_empty() { return Some((tool_name, "{}".to_string())); }
         // if it looks like JSON object, return as-is
         if args_raw.starts_with('{') {
-            // try to parse as JSON; if fails, still return raw (best-effort)
+            // try to parse as JSON; if fails, coerce JS shorthand ({path: "x"})
             if serde_json::from_str::<serde_json::Value>(args_raw).is_ok() {
                 return Some((tool_name, args_raw.to_string()));
             }
-            // best-effort: wrap not possible; return None to avoid bad args
+            // best-effort: coerce JS object literal ({path: "x"}) to JSON
+            if let Some(obj) = coerce_js_arg_object(args_raw) {
+                if let Ok(json) = serde_json::to_string(&obj) {
+                    return Some((tool_name, json));
+                }
+            }
             return None;
         }
         None
@@ -706,6 +797,68 @@ pub fn parse_pseudo_xml_tool_call(text: &str) -> Option<(String, String)> {
     if key != "cmd" { obj.entry("cmd".to_string()).or_insert(serde_json::Value::String(value)); }
     let args = serde_json::Value::Object(obj).to_string();
     Some((name.to_string(), args))
+}
+
+/// Lenient variant of `salvage_js_tool_call`: when the strict pattern
+/// (`tools.x.y({...})`) fails, fall back to the tool name detected by
+/// `detect_js_tool_name` and extract the first `<tool_name>(...)`
+/// call's argument list (strict JSON or JS object literal coercion).
+pub fn salvage_js_tool_call_lenient(s: &str) -> Option<(String, String)> {
+    if let Some(r) = salvage_js_tool_call(s) { return Some(r); }
+    let name = detect_js_tool_name(s)?;
+    // Locate the first whole-word `name` followed (after whitespace) by '('.
+    let bytes = s.as_bytes();
+    let mut search_from = 0usize;
+    loop {
+        let rest = &s[search_from..];
+        let idx = rest.find(&name)?;
+        let abs = search_from + idx;
+        if abs > 0 && (bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_') {
+            search_from = abs + 1;
+            continue;
+        }
+        let after = abs + name.len();
+        let mut j = after;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+        if j < bytes.len() && bytes[j] == b'(' {
+            // capture the balanced argument list after '('
+            let args_start = j + 1;
+            let mut depth: i32 = 1;
+            let mut in_str: Option<char> = None;
+            let mut esc = false;
+            let mut end: Option<usize> = None;
+            for (ci, ch) in s[args_start..].char_indices() {
+                let abs_idx = args_start + ci;
+                if esc { esc = false; continue; }
+                if let Some(q) = in_str {
+                    if ch == '\\' { esc = true; }
+                    else if ch == q { in_str = None; }
+                    continue;
+                }
+                match ch {
+                    '"' | '\'' | '`' => { in_str = Some(ch); }
+                    '(' => { depth += 1; }
+                    ')' => { depth -= 1; if depth == 0 { end = Some(abs_idx); break; } }
+                    _ => {}
+                }
+            }
+            let end = end?;
+            let args_raw = s[args_start..end].trim();
+            if args_raw.is_empty() {
+                return Some((name.to_string(), "{}".to_string()));
+            }
+            if args_raw.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(args_raw) {
+                    if let Ok(json) = serde_json::to_string(&v) { return Some((name.to_string(), json)); }
+                }
+                if let Some(obj) = coerce_js_arg_object(args_raw) {
+                    if let Ok(json) = serde_json::to_string(&obj) { return Some((name.to_string(), json)); }
+                }
+            }
+            return None;
+        }
+        search_from = after;
+    }
 }
 
 /// Detect intended tool name from a JS CodeMode snippet (best-effort).
@@ -1541,6 +1694,61 @@ mod unalias_tests {
     fn salvage_js_tool_call_rejects_promise_all() {
         let js = r#"await Promise.all([tools["vps-mcp"].run_command({"node":"node-ai","command":"ls"})])"#;
         assert!(crate::openai::tools::salvage_js_tool_call(js).is_none());
+    }
+
+    #[test]
+    fn salvage_js_tool_call_coerces_shorthand_args() {
+        // Model emits JS object shorthand ({path: "x"}) instead of JSON.
+        let js = r#"await tools.session_move({path: "work/a.txt", node: "node-ai"})"#;
+        let got = crate::openai::tools::salvage_js_tool_call(js).unwrap();
+        assert_eq!(got.0, "session_move");
+        let v: serde_json::Value = serde_json::from_str(&got.1).unwrap();
+        assert_eq!(v.get("path").and_then(|x| x.as_str()), Some("work/a.txt"));
+        assert_eq!(v.get("node").and_then(|x| x.as_str()), Some("node-ai"));
+    }
+
+    #[test]
+    fn salvage_js_tool_call_coerces_single_quoted_args() {
+        let js = r#"await tools.session_move({'path': 'a/b', 'recursive': true, 'limit': null})"#;
+        let got = crate::openai::tools::salvage_js_tool_call(js).unwrap();
+        assert_eq!(got.0, "session_move");
+        let v: serde_json::Value = serde_json::from_str(&got.1).unwrap();
+        assert_eq!(v.get("path").and_then(|x| x.as_str()), Some("a/b"));
+        assert_eq!(v.get("recursive"), Some(&serde_json::json!(true)));
+        assert_eq!(v.get("limit"), Some(&serde_json::json!(null)));
+    }
+
+    #[test]
+    fn salvage_js_tool_call_coerces_namespaced_shorthand() {
+        let js = r#"await tools["vps-mcp"].run_command({node: "node-ai", command: "ls -la /tmp"})"#;
+        let got = crate::openai::tools::salvage_js_tool_call(js).unwrap();
+        assert_eq!(got.0, "run_command");
+        let v: serde_json::Value = serde_json::from_str(&got.1).unwrap();
+        assert_eq!(v.get("node").and_then(|x| x.as_str()), Some("node-ai"));
+        assert_eq!(v.get("command").and_then(|x| x.as_str()), Some("ls -la /tmp"));
+    }
+
+    #[test]
+    fn detect_js_tool_name_finds_shorthand_target() {
+        let js = r#"await tools.session_move({path: "a/b"})"#;
+        assert_eq!(crate::openai::tools::detect_js_tool_name(js).as_deref(), Some("session_move"));
+    }
+
+    #[test]
+    fn salvage_js_tool_call_lenient_extracts_first_call_shorthand() {
+        // Strict rejects (multiple tools references); lenient falls back to
+        // the detected tool name and the first call's (coerced) args.
+        let js = r#"const r = tools.session_move({path: "x"}); const q = tools.read({path: "y"})"#;
+        let got = crate::openai::tools::salvage_js_tool_call_lenient(js).unwrap();
+        assert_eq!(got.0, "session_move");
+        let v: serde_json::Value = serde_json::from_str(&got.1).unwrap();
+        assert_eq!(v.get("path").and_then(|x| x.as_str()), Some("x"));
+    }
+
+    #[test]
+    fn salvage_js_tool_call_lenient_rejects_non_object_args() {
+        let js = r#"const r = tools.session_move(path);"#;
+        assert!(crate::openai::tools::salvage_js_tool_call_lenient(js).is_none());
     }
 
     #[test]

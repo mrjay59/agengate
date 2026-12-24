@@ -1769,7 +1769,7 @@ async fn emit_event(
                                     let tname = emitted_name.trim().to_ascii_lowercase();
                                     let is_shell_exec = matches!(tname.as_str(), "exec_command" | "execcommand" | "bash" | "shell" | "sh" | "terminal");
                                     let is_codemode_execute = tname == "execute";
-                                    if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call(s) {
+                                    if let Some((tool_name, tool_args)) = crate::openai::tools::salvage_js_tool_call_lenient(s) {
                                         let tn = tool_name.trim().to_ascii_lowercase();
                                         if matches!(tn.as_str(), "exec_command" | "execcommand" | "execute" | "bash" | "shell" | "sh" | "terminal") {
                                             if let Ok(av) = serde_json::from_str::<serde_json::Value>(&tool_args) {
