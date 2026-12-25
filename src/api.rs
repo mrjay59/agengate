@@ -1764,7 +1764,8 @@ async fn emit_event(
                                 // Node-local execution guards belong in the provider/bridge execution layer.
                                 let looks_js = (s.contains("tools.") && (s.contains("await ") || s.contains("Promise.all(") || s.contains("run_command(") || s.contains("upload_file(") || s.contains("list_files(")))
                                     || s.contains("Promise.all(")
-                                    || (s.contains("await ") && s.contains("search("));
+                                    || (s.contains("await ") && s.contains("search("))
+                                    || ((s.contains("run_command(") || s.contains("upload_file(") || s.contains("download_file(") || s.contains("check_status(") || s.contains("list_dir(") || s.contains("service_mgmt(")) && (s.contains("({") || s.contains("await ") || s.contains("return ")));
                                 if looks_js {
                                     let tname = emitted_name.trim().to_ascii_lowercase();
                                     let is_shell_exec = matches!(tname.as_str(), "exec_command" | "execcommand" | "bash" | "shell" | "sh" | "terminal");
@@ -1793,10 +1794,7 @@ async fn emit_event(
                                         args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                                     } else {
                                         let detected = crate::openai::tools::detect_js_tool_name(s);
-                                        let msg = match detected.as_deref() {
-                                            Some(n) => format!("AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as {}.code/cmd (JS). Call tool '{n}' directly with its schema args.", emitted_name),
-                                            None => format!("AGENTGATE_INVALID_CODEMODE: {}.cmd/code contains JS CodeMode, not a shell command. Call the target tool directly with schema args.", emitted_name),
-                                        };
+                                        let msg = crate::openai::tools::codemode_error_message(&emitted_name, detected.as_deref());
                                         obj.insert("cmd".to_string(), serde_json::Value::String(crate::openai::tools::js_in_cmd_error(&msg)));
                                         args_owned = serde_json::to_string(&v).unwrap_or(args_owned);
                                     }

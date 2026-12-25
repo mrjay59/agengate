@@ -864,37 +864,73 @@ pub fn salvage_js_tool_call_lenient(s: &str) -> Option<(String, String)> {
 /// Detect intended tool name from a JS CodeMode snippet (best-effort).
 pub fn detect_js_tool_name(s: &str) -> Option<String> {
     if let Some((name, _)) = salvage_js_tool_call(s) { return Some(name); }
-    let idx = s.find("tools")?;
-    let rest = &s[idx + 5..];
-    let mut segs: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    let bytes = rest.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'.' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') { i += 1; }
-            if i > start { segs.push(rest[start..i].to_string()); continue; }
-            break;
-        } else if bytes[i] == b'[' {
-            i += 1;
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
-            if i >= bytes.len() { break; }
-            let q = bytes[i] as char;
-            if q == '"' || q == '\'' {
+    if let Some(idx) = s.find("tools") {
+        let rest = &s[idx + 5..];
+        let mut segs: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        let bytes = rest.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'.' {
                 i += 1;
                 let start = i;
-                while i < bytes.len() && (bytes[i] as char) != q { i += 1; }
-                if i > start { segs.push(rest[start..i].to_string()); }
-                if i < bytes.len() { i += 1; }
+                while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') { i += 1; }
+                if i > start { segs.push(rest[start..i].to_string()); continue; }
+                break;
+            } else if bytes[i] == b'[' {
+                i += 1;
                 while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
-                if i < bytes.len() && bytes[i] == b']' { i += 1; continue; }
-            }
-            break;
-        } else if (bytes[i] as char).is_whitespace() { i += 1; continue; }
-        else { break; }
+                if i >= bytes.len() { break; }
+                let q = bytes[i] as char;
+                if q == '"' || q == '\'' {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && (bytes[i] as char) != q { i += 1; }
+                    if i > start { segs.push(rest[start..i].to_string()); }
+                    if i < bytes.len() { i += 1; }
+                    while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
+                    if i < bytes.len() && bytes[i] == b']' { i += 1; continue; }
+                }
+                break;
+            } else if (bytes[i] as char).is_whitespace() { i += 1; continue; }
+            else { break; }
+        }
+        if let Some(last) = segs.last().cloned() { return Some(last); }
     }
-    segs.last().cloned()
+    // Fallback: bare call like `await run_command({...})` / `run_command({...})`
+    // Common when model forgets `tools.` namespace.
+    let known = [
+        "run_command","upload_file","download_file","check_status","system_info","service_mgmt","list_nodes","list_dir","list_files",
+        "team_members","team_send_message","team_task_create","team_task_update","team_task_list","team_read_messages",
+        "team_spawn_agent","team_list_assistants","team_describe_assistant","team_interrupt_agent","team_shutdown_agent",
+        "read","write","edit","glob","grep","bash","shell","exec_command",
+    ];
+    let lower = s.to_lowercase();
+    for name in known {
+        let needle = format!("{name}(");
+        if lower.contains(&needle) {
+            return Some(name.to_string());
+        }
+    }
+    // Generic: `await <ident>(` where ident looks tool-ish (has underscore or common verb)
+    for prefix in ["await ", "return "] {
+        let mut start = 0usize;
+        while let Some(pos) = lower[start..].find(prefix) {
+            let i = start + pos + prefix.len();
+            let rest = &s[i..];
+            let ident: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            if ident.len() >= 3 {
+                let after = &rest[ident.len()..];
+                if after.trim_start().starts_with('(') {
+                    let il = ident.to_lowercase();
+                    if il.contains('_') || ["read","write","edit","glob","grep","bash","shell","exec","list","check","run","upload","download","send","create","update"].iter().any(|p| il.starts_with(p)) {
+                        return Some(ident);
+                    }
+                }
+            }
+            start = i;
+        }
+    }
+    None
 }
 
 /// Guard: on Windows nodes, shell commands that are clearly Linux-style will fail in PowerShell.
@@ -973,6 +1009,18 @@ pub fn js_in_cmd_error(msg: &str) -> String {
     #[cfg(not(windows))]
     { format!("sh -c 'echo {}; exit 1'", safe) }
 }
+/// User-facing guidance when model emits CodeMode/JS instead of a real tool call.
+pub fn codemode_error_message(emitted_name: &str, detected: Option<&str>) -> String {
+    match detected {
+        Some(n) => format!(
+            "AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as {emitted_name}.code/cmd (JS). Do NOT use execute.code or CodeMode. Call tool '{n}' directly with schema args. If '{n}' is not visible, call agentgate_search_tools(query=\"{n}\") then call it directly or via agentgate_call_tool."
+        ),
+        None => format!(
+            "AGENTGATE_INVALID_CODEMODE: {emitted_name}.cmd/code contains JS CodeMode, not a shell command. Do NOT use execute.code or CodeMode. Call agentgate_search_tools to find the needed tool (e.g. vps-mcp run_command/upload_file), then call the real tool directly with schema args."
+        ),
+    }
+}
+
 /// When a model mistakenly puts JS/CodeMode into ExecCommand.cmd, either salvage
 /// a plain nested shell command (local only) or return a clear failing command.
 pub fn js_in_cmd_replacement(s: &str) -> String {
@@ -1014,10 +1062,7 @@ pub fn js_in_cmd_replacement(s: &str) -> String {
         }
     }
     let detected = detect_js_tool_name(s);
-    let msg = match detected.as_deref() {
-        Some(n) => format!("AGENTGATE_INVALID_CODEMODE: detected tool '{n}' but call was sent as ExecCommand/execute code (JS). Call tool '{n}' directly with its schema args."),
-        None => "AGENTGATE_INVALID_CODEMODE: ExecCommand.cmd/code contains JS CodeMode, not a shell command. Call the target tool directly with schema args.".to_string(),
-    };
+    let msg = codemode_error_message("ExecCommand/execute", detected.as_deref());
     js_in_cmd_error(&msg)
 }
 /// Map of `original name -> alias` for the tools that need one.
