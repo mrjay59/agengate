@@ -289,21 +289,35 @@ impl OpenCodeSession {
         } else {
             config.model.clone()
         };
+        // FIX-MCP-PERM-01: `opencode run` is non-interactive; permission prompts
+        // that require confirmation can deadlock tool execution. Default to auto-approve
+        // for bridge runs (can be disabled with AGENTGATE_OPENCODE_AUTO_APPROVE=0).
+        let auto_approve = std::env::var("AGENTGATE_OPENCODE_AUTO_APPROVE")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        let has_auto = profile.args.iter().any(|a| a == "--auto" || a == "--yolo");
         if has_run {
             cmd.arg("run");
+            if auto_approve && !has_auto {
+                cmd.arg("--auto");
+            }
             cmd.arg("--model").arg(&cli_model);
             if let Some(sid) = &opencode_session_id {
                 cmd.arg("--session").arg(sid);
             }
             // FIX-PROMPT-01: strip system prompt by default — don't forward via --system
             for a in &profile.args {
-                if a != "run" && a != "--model" {
+                if a != "run" && a != "--model" && a != "--auto" && a != "--yolo" {
                     // drop any stray --model (we set explicitly)
                     cmd.arg(a);
                 }
             }
         } else {
-            cmd.arg("run").arg("--model").arg(&cli_model);
+            cmd.arg("run");
+            if auto_approve && !has_auto {
+                cmd.arg("--auto");
+            }
+            cmd.arg("--model").arg(&cli_model);
             if let Some(sid) = &opencode_session_id {
                 cmd.arg("--session").arg(sid);
             }
@@ -837,28 +851,35 @@ impl OpenCodeSession {
         let (mut mcp_config, mut mcp_servers_config) = if transport == "stdio_shim" {
             // Command-based MCP server (stdio shim). Include multiple field names
             // for compatibility across OpenCode config schema variants.
+            // V2: mcp.servers.<name> + codemode:false (tools exposed directly, not via execute).
+            // Keep mcp.agentgate/mcpServers.agentgate for backward compat.
+            let agentgate_entry = serde_json::json!({
+                "type": "local",
+                "command": [
+                    agentgate_bin.clone(),
+                    "mcp-shim".to_string(),
+                    "--session".to_string(),
+                    session_id.to_string(),
+                    "--token".to_string(),
+                    token.to_string(),
+                    "--host".to_string(),
+                    bridge_host.to_string(),
+                    "--port".to_string(),
+                    port.to_string()
+                ],
+                "environment": {
+                    "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str.clone(),
+                    "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                    "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
+                },
+                "codemode": false,
+                "enabled": true
+            });
             let mcp = serde_json::json!({
-                "agentgate": {
-                    "type": "local",
-                    "command": [
-                        agentgate_bin.clone(),
-                        "mcp-shim".to_string(),
-                        "--session".to_string(),
-                        session_id.to_string(),
-                        "--token".to_string(),
-                        token.to_string(),
-                        "--host".to_string(),
-                        bridge_host.to_string(),
-                        "--port".to_string(),
-                        port.to_string()
-                    ],
-                    "environment": {
-                        "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str.clone(),
-                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
-                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
-                    },
-                    "enabled": true
-                }
+                "servers": {
+                    "agentgate": agentgate_entry.clone()
+                },
+                "agentgate": agentgate_entry
             });
             let mcp_servers = serde_json::json!({
                 "agentgate": {
@@ -868,7 +889,8 @@ impl OpenCodeSession {
                         "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str,
                         "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
                         "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
-                    }
+                    },
+                    "codemode": false
                 }
             });
             info!(
@@ -876,28 +898,35 @@ impl OpenCodeSession {
                 port = port,
                 session_id = %session_id,
                 tools_count = tools.len(),
-                "Generated stdio_shim MCP config"
+                "Generated stdio_shim MCP config (v2 mcp.servers + codemode:false)"
             );
             (mcp, mcp_servers)
         } else {
             // Default HTTP transport (spec §12.2 style) + compatibility key.
+            // V2: mcp.servers.<name> + codemode:false.
             let url = format!("http://{bridge_host}:{port}/_bridge/mcp/{session_id}");
+            let agentgate_entry = serde_json::json!({
+                "type": "remote",
+                "url": url.clone(),
+                "headers": { "Authorization": format!("Bearer {token}") },
+                "codemode": false,
+                "enabled": true
+            });
             let mcp = serde_json::json!({
-                "agentgate": {
-                    "type": "remote",
-                    "url": url.clone(),
-                    "headers": { "Authorization": format!("Bearer {token}") },
-                    "enabled": true
-                }
+                "servers": {
+                    "agentgate": agentgate_entry.clone()
+                },
+                "agentgate": agentgate_entry
             });
             let mcp_servers = serde_json::json!({
                 "agentgate": {
                     "type": "http",
                     "url": url,
-                    "headers": { "Authorization": format!("Bearer {token}") }
+                    "headers": { "Authorization": format!("Bearer {token}") },
+                    "codemode": false
                 }
             });
-            tracing::info!(target: "agentgate.bridge.opencode.config", port = port, session_id = %session_id, "Generated HTTP MCP config");
+            tracing::info!(target: "agentgate.bridge.opencode.config", port = port, session_id = %session_id, "Generated HTTP MCP config (v2 mcp.servers + codemode:false)");
             (mcp, mcp_servers)
         };
 
@@ -933,6 +962,9 @@ impl OpenCodeSession {
         // CodeMode `execute` is always disabled in the bridge (any isolation
         // mode): the model must call the client's real tools directly instead
         // of emitting `execute.code` JS.
+        // V2 bridge note: agentgate MCP server is configured with codemode:false,
+        // so tools should be exposed directly. We still deny execute as defense-in-depth,
+        // but explicitly allow agentgate MCP tool permissions for V2 policy evaluation.
         {
             let mut tools_map = serde_json::Map::new();
             if let Some(tools_obj) = tool_disable.get("tools").and_then(|v| v.as_object()) {
@@ -947,8 +979,21 @@ impl OpenCodeSession {
                     if let Some(perm_obj) = tool_disable.get("permission").and_then(|v| v.as_object()) {
                         let mut perm = perm_obj.clone();
                         perm.insert("execute".to_string(), serde_json::Value::String("deny".to_string()));
+                        // Allow agentgate MCP bridge tools explicitly (V1-style namespacing patterns).
+                        perm.insert("agentgate_*".to_string(), serde_json::Value::String("allow".to_string()));
+                        perm.insert("mcp__agentgate__*".to_string(), serde_json::Value::String("allow".to_string()));
                         obj.insert("permission".to_string(), serde_json::Value::Object(perm));
                     }
+                    // V2-style permissions array (compat alongside V1 permission object).
+                    // Explicit allow for agentgate bridge tools; explicit deny for execute.
+                    obj.insert(
+                        "permissions".to_string(),
+                        serde_json::json!([
+                            { "action": "agentgate_*", "resource": "*", "effect": "allow" },
+                            { "action": "mcp__agentgate__*", "resource": "*", "effect": "allow" },
+                            { "action": "execute", "resource": "*", "effect": "deny" }
+                        ]),
+                    );
                 }
             }
         }
@@ -1087,28 +1132,34 @@ impl OpenCodeSession {
         let tools_file_str = tools_file.to_string_lossy().to_string();
 
         let (mut mcp_config, mut mcp_servers_config) = if transport == "stdio_shim" {
+            // V2: mcp.servers.<name> + codemode:false. Keep compat keys.
+            let agentgate_entry = serde_json::json!({
+                "type": "local",
+                "command": [
+                    agentgate_bin.clone(),
+                    "mcp-shim".to_string(),
+                    "--session".to_string(),
+                    session_id.to_string(),
+                    "--token".to_string(),
+                    token.to_string(),
+                    "--host".to_string(),
+                    bridge_host.to_string(),
+                    "--port".to_string(),
+                    port.to_string()
+                ],
+                "environment": {
+                    "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str.clone(),
+                    "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
+                    "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
+                },
+                "codemode": false,
+                "enabled": true
+            });
             let mcp = serde_json::json!({
-                "agentgate": {
-                    "type": "local",
-                    "command": [
-                        agentgate_bin.clone(),
-                        "mcp-shim".to_string(),
-                        "--session".to_string(),
-                        session_id.to_string(),
-                        "--token".to_string(),
-                        token.to_string(),
-                        "--host".to_string(),
-                        bridge_host.to_string(),
-                        "--port".to_string(),
-                        port.to_string()
-                    ],
-                    "environment": {
-                        "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str.clone(),
-                        "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
-                        "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
-                    },
-                    "enabled": true
-                }
+                "servers": {
+                    "agentgate": agentgate_entry.clone()
+                },
+                "agentgate": agentgate_entry
             });
             let mcp_servers = serde_json::json!({
                 "agentgate": {
@@ -1118,25 +1169,32 @@ impl OpenCodeSession {
                         "AGENTGATE_SHIM_TOOLS_FILE": tools_file_str,
                         "AGENTGATE_SHIM_IDLE_TIMEOUT_SECS": crate::provider::bridge::shim::DEFAULT_IDLE_TIMEOUT_SECS.to_string(),
                         "AGENTGATE_SHIM_MAX_LIFETIME_SECS": crate::provider::bridge::shim::DEFAULT_MAX_LIFETIME_SECS.to_string(),
-                    }
+                    },
+                    "codemode": false
                 }
             });
             (mcp, mcp_servers)
         } else {
             let url = format!("http://{bridge_host}:{port}/_bridge/mcp/{session_id}");
+            let agentgate_entry = serde_json::json!({
+                "type": "remote",
+                "url": url.clone(),
+                "headers": { "Authorization": format!("Bearer {token}") },
+                "codemode": false,
+                "enabled": true
+            });
             let mcp = serde_json::json!({
-                "agentgate": {
-                    "type": "remote",
-                    "url": url.clone(),
-                    "headers": { "Authorization": format!("Bearer {token}") },
-                    "enabled": true
-                }
+                "servers": {
+                    "agentgate": agentgate_entry.clone()
+                },
+                "agentgate": agentgate_entry
             });
             let mcp_servers = serde_json::json!({
                 "agentgate": {
                     "type": "http",
                     "url": url,
-                    "headers": { "Authorization": format!("Bearer {token}") }
+                    "headers": { "Authorization": format!("Bearer {token}") },
+                    "codemode": false
                 }
             });
             (mcp, mcp_servers)
@@ -1218,14 +1276,15 @@ impl OpenCodeSession {
     /// Wait for the CLI to initialize and connect to MCP
     /// This is a best-effort wait; actual initialization happens asynchronously
     async fn wait_for_mcp_initialize(&self) -> Result<()> {
-        // FIX-LATENCY-01: the previous unconditional 500 ms sleep was paid on
-        // every spawn. The CLI/MCP handshake has no observable ready signal in
-        // this session yet, so keep a short bounded wait and make it tunable.
-        // Override with AGENTGATE_MCP_INIT_WAIT_MS if a slower environment needs it.
+        // FIX-LATENCY-01: keep a bounded wait and make it tunable.
+        // FIX-MCP-RACE-01: opencode may need ~2s to complete MCP setup before the
+        // first prompt; 200ms was too aggressive and could send a turn before
+        // bridge tools were visible. Default to 2000ms; override via
+        // AGENTGATE_MCP_INIT_WAIT_MS for slower/faster environments.
         let wait_ms = std::env::var("AGENTGATE_MCP_INIT_WAIT_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(200);
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2000);
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         Ok(())
     }
