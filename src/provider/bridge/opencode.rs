@@ -159,6 +159,8 @@ struct OpenCodeSession {
     /// events. Used to resume the same CLI conversation via `--session` on the
     /// next spawn (session reuse across turns).
     opencode_session_id: Arc<RwLock<Option<String>>>,
+    /// Whether the bridge tool-usage hint has been injected into the prompt.
+    hint_sent: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OpenCodeSession {
@@ -631,6 +633,7 @@ impl OpenCodeSession {
             tool_names,
             keep_alive,
             opencode_session_id: opencode_session_id_cell,
+            hint_sent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         // Wait for MCP initialization
@@ -1362,6 +1365,18 @@ impl BridgeSession for OpenCodeSession {
         // both required and safe. See commit e32a0d1 which dropped the EOF.
         let mut stdin_guard = self.stdin.lock().await;
         if let Some(stdin) = stdin_guard.as_mut() {
+            let hint = if !self.hint_sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                "[AGENTGATE TOOL HINT]\n\
+- Use only tool names that are actually available in this session (exact names). Do not invent names like ExecCommand/vps-mcp if they are not listed.\n\
+- If a needed tool is not visible, call agentgate_search_tools (query) to discover the real tool name, then call agentgate_call_tool (name,args).\n\
+- Do NOT use CodeMode/execute JavaScript (no execute.code / run_command(...) scripts). Call tools directly.\n\
+[END AGENTGATE TOOL HINT]\n\n"
+            } else {
+                ""
+            };
+            if !hint.is_empty() {
+                stdin.write_all(hint.as_bytes()).await?;
+            }
             stdin.write_all(text.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
             stdin.flush().await?;
