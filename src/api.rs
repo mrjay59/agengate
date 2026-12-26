@@ -1260,7 +1260,7 @@ async fn chat_completions(
                     let session_id = request_for_retry.session_id.clone().unwrap_or_else(|| "-".to_string());
                     let node_id = registry_clone.config.read().await.cluster.node_id.clone();
                     let footer = format!(
-                        "\n\n<div align=\"right\"><sub>{} | {} | {}</sub></div>",
+                        "\n\n---\n*{} | {} | {}*",
                         session_id, node_id, attempt_model
                     );
                     let _ = send_sse(&tx, &ctx.chunk(serde_json::json!({ "content": footer }), None)).await;
@@ -1375,7 +1375,7 @@ async fn chat_completions(
         if turn_footer_enabled && !has_tool_calls {
             let node_id = registry.config.read().await.cluster.node_id.clone();
             let footer = format!(
-                "\n\n<div align=\"right\"><sub>{} | {} | {}</sub></div>",
+                "\n\n---\n*{} | {} | {}*",
                 session_id_for_footer, node_id, routed_model
             );
             if let Some(msg) = value.get_mut("choices").and_then(|c| c.get_mut(0)).and_then(|c| c.get_mut("message")) {
