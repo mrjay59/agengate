@@ -1252,6 +1252,19 @@ async fn chat_completions(
                 for delta in writer.close_think() {
                     let _ = send_sse(&tx, &ctx.chunk(delta, None)).await;
                 }
+                // End-of-turn footer (visible in AionUI). Never emitted for tool_calls.
+                let footer_enabled = std::env::var("AGENTGATE_TURN_FOOTER")
+                    .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+                    .unwrap_or(true);
+                if footer_enabled {
+                    let session_id = request_for_retry.session_id.clone().unwrap_or_else(|| "-".to_string());
+                    let node_id = registry_clone.config.read().await.cluster.node_id.clone();
+                    let footer = format!(
+                        "\n\n<div align=\"right\"><sub>{} | {} | {}</sub></div>",
+                        session_id, node_id, attempt_model
+                    );
+                    let _ = send_sse(&tx, &ctx.chunk(serde_json::json!({ "content": footer }), None)).await;
+                }
                 let _ = send_sse(&tx, &ctx.chunk(serde_json::json!({}), Some("stop"))).await;
             }
             let _ = tx
@@ -1304,6 +1317,7 @@ async fn chat_completions(
 
         Ok(res)
     } else {
+        let session_id_for_footer = request.session_id.clone().unwrap_or_else(|| "-".to_string());
         let response = match tokio::time::timeout(registry.request_timeout, registry.chat_completion(request)).await {
             Ok(Ok(resp)) => {
                 if let Some(mode_label) = resume_mode {
@@ -1353,7 +1367,27 @@ async fn chat_completions(
             .and_then(|c| c.message.tool_calls.as_ref())
             .map(|t| !t.is_empty())
             .unwrap_or(false);
-        let value = apply_non_stream_format(response, format, &reasoning_cfg);
+        let mut value = apply_non_stream_format(response, format, &reasoning_cfg);
+        // End-of-turn footer for non-stream responses (not for tool_calls).
+        let turn_footer_enabled = std::env::var("AGENTGATE_TURN_FOOTER")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        if turn_footer_enabled && !has_tool_calls {
+            let node_id = registry.config.read().await.cluster.node_id.clone();
+            let footer = format!(
+                "\n\n<div align=\"right\"><sub>{} | {} | {}</sub></div>",
+                session_id_for_footer, node_id, routed_model
+            );
+            if let Some(msg) = value.get_mut("choices").and_then(|c| c.get_mut(0)).and_then(|c| c.get_mut("message")) {
+                if let Some(content) = msg.get_mut("content") {
+                    if let Some(s) = content.as_str() {
+                        *content = serde_json::Value::String(format!("{}{}", s, footer));
+                    } else if content.is_null() {
+                        *content = serde_json::Value::String(footer);
+                    }
+                }
+            }
+        }
         // FIX-QUOTA-ACCOUNTING: upstream usage wins; fall back to a chars/4
         // estimator and flag it so reports can distinguish the two.
         let content_out_bytes = serde_json::to_string(&value)

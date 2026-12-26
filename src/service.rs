@@ -4141,14 +4141,25 @@ impl ServiceRegistry {
                         let req = req.clone();
                         tokio::spawn(async move { provider.send_chat_completion_stream(&model, req, inner_tx).await })
                     };
+                    let disconnect_session_id = req.session_id.clone();
                     let stream_result = tokio::select! {
                         res = &mut provider_task => match res {
                             Ok(r) => r,
                             Err(e) => Err(anyhow::anyhow!("provider stream task failed: {}", e)),
                         },
                         _ = tx.closed() => {
-                            tracing::info!(target: "agentgate.transport", provider_id = %provider_id, model = %model, "client disconnected; aborting provider stream");
+                            tracing::info!(target: "agentgate.transport", provider_id = %provider_id, model = %model, session_id = ?disconnect_session_id, "client disconnected; aborting provider stream");
                             provider_task.abort();
+                            // Best-effort: close bridge session so opencode CLI child/upstream is not orphaned.
+                            provider.abort_session_on_disconnect(disconnect_session_id.as_deref()).await;
+                            crate::portal::emit_cluster_event(serde_json::json!({
+                                "event": "client-disconnected",
+                                "ts": chrono::Utc::now().to_rfc3339(),
+                                "provider_id": provider_id,
+                                "model": model,
+                                "session_id": disconnect_session_id,
+                                "action": "aborted_provider_stream"
+                            }));
                             Err(anyhow::anyhow!("client disconnected"))
                         }
                     };
@@ -4179,6 +4190,8 @@ impl ServiceRegistry {
                                 error_class = crate::transport::classify_message(&err_str).as_str(),
                                 "client disconnected; skipping retry/failover"
                             );
+                            // Best-effort: close bridge session so opencode CLI child/upstream is not orphaned.
+                            provider.abort_session_on_disconnect(req.session_id.as_deref()).await;
                             crate::metrics::init_metrics().record_error("bridge_transport_client_gone", "skip");
                             break;
                         }

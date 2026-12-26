@@ -267,6 +267,10 @@ pub trait CliProvider: Send + Sync {
     fn is_bridge(&self) -> bool {
         false
     }
+    /// Best-effort cleanup when the downstream client disconnected mid-stream.
+    /// Bridge providers should close/retire the active session so a spawned CLI
+    /// child (e.g. opencode -> 9router) does not keep running orphaned.
+    async fn abort_session_on_disconnect(&self, _session_id: Option<&str>) {}
     async fn send_chat_completion(
         &self,
         model: &str,
@@ -2053,21 +2057,20 @@ impl Drop for StreamSessionCleanupGuard {
         let keep_alive = self.keep_alive;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if keep_alive {
-                    // Do not kill resumable sessions on stream abort/disconnect; store for reuse.
-                    if let Some(map) = persistent {
-                        let mut sessions = map.write().await;
-                        sessions.insert(sid.clone(), PersistentSession { session: session.clone(), created_at: std::time::Instant::now() });
-                    }
-                    tracing::info!(target: "bridge.cli", session_id = %sid, "stream aborted; preserving keep-alive CLI session (orphan guard)");
-                } else {
-                    if let Some(map) = persistent {
-                        let mut sessions = map.write().await;
-                        sessions.remove(&sid);
-                    }
-                    tracing::info!(target: "bridge.cli", session_id = %sid, "stream aborted; closing CLI session (orphan guard)");
-                    let _ = session.close().await;
+                // Always close on abort/disconnect. Preserving a keep-alive session here
+                // leaks the CLI child (e.g. opencode -> 9router) when the client disconnected
+                // mid-turn but the child is still generating upstream.
+                if let Some(map) = persistent {
+                    let mut sessions = map.write().await;
+                    sessions.remove(&sid);
                 }
+                tracing::info!(
+                    target: "bridge.cli",
+                    session_id = %sid,
+                    keep_alive,
+                    "stream aborted/disconnected; closing CLI session (orphan guard)"
+                );
+                let _ = session.close().await;
             });
         }
     }
@@ -2660,6 +2663,31 @@ impl CliProvider for BridgeCliProvider {
         true
     }
 
+    async fn abort_session_on_disconnect(&self, session_id: Option<&str>) {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        // Remove persistent session (if any) and close it so the CLI child is killed.
+        let session = self.persistent_sessions.write().await.remove(sid);
+        if let Some(ps) = session {
+            tracing::warn!(
+                target: "agentgate.transport",
+                provider_id = %self.id,
+                session_id = %sid,
+                "client disconnected; closing bridge session to stop orphaned CLI/upstream"
+            );
+            let _ = ps.session.close().await;
+        } else {
+            // No persistent session object to close here; best-effort marker for diagnostics.
+            tracing::info!(
+                target: "agentgate.transport",
+                provider_id = %self.id,
+                session_id = %sid,
+                "client disconnected; no persistent bridge session found to close"
+            );
+        }
+    }
+
     fn bin(&self) -> Option<String> {
         self.bin.clone()
     }
@@ -3030,7 +3058,10 @@ impl CliProvider for BridgeCliProvider {
         }
         let ctx = serde_json::to_string_pretty(&rc).unwrap_or_default();
         if !user_message.starts_with("[runtime_context]") {
-            user_message = format!("[runtime_context]\n{}\n[/runtime_context]\n\n{}", ctx, user_message);
+            user_message = format!(
+                "[runtime_context]\n{}\n[/runtime_context]\n\n[workspace_pin] Use the runtime_context above as the pinned workspace/env for this session. Do not rediscover it with repeated tool calls (pwd/ls/find/env/cat config). Use the given cwd/workspace_root directly.\n[/workspace_pin]\n\n{}",
+                ctx, user_message
+            );
         }
         // FIX-SESSION-HISTORY-POINTER: point the model at the full on-disk
         // conversation history so it can recover details outside the window.
@@ -3449,7 +3480,10 @@ impl CliProvider for BridgeCliProvider {
         }
         let ctx = serde_json::to_string_pretty(&rc).unwrap_or_default();
         if !user_message.starts_with("[runtime_context]") {
-            user_message = format!("[runtime_context]\n{}\n[/runtime_context]\n\n{}", ctx, user_message);
+            user_message = format!(
+                "[runtime_context]\n{}\n[/runtime_context]\n\n[workspace_pin] Use the runtime_context above as the pinned workspace/env for this session. Do not rediscover it with repeated tool calls (pwd/ls/find/env/cat config). Use the given cwd/workspace_root directly.\n[/workspace_pin]\n\n{}",
+                ctx, user_message
+            );
         }
         // FIX-SESSION-HISTORY-POINTER: point the model at the full on-disk
         // conversation history so it can recover details outside the window.
