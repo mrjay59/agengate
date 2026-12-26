@@ -156,6 +156,9 @@ pub struct BridgeSession {
     pub full_catalog: Vec<ToolSchema>,
     /// Recently used tool names (most recent last), used as dynamic priority signal.
     pub recent_used: Vec<String>,
+    /// Stable AgentGate session id (e.g. auto:...) used to carry recent-used across
+    /// per-request bridge sessions for tool prioritization.
+    pub agent_session_id: Option<String>,
     pub created_at: std::time::Instant,
     pub isolation_active: bool,
 }
@@ -167,6 +170,8 @@ pub struct BridgeServer {
     tool_schemas: Arc<RwLock<HashMap<String, ToolSchema>>>,
     parked_runs: Arc<Mutex<HashMap<String, Run>>>,
     sessions: Arc<RwLock<HashMap<String, BridgeSession>>>,
+    /// Recent used tool names keyed by stable AgentGate session id.
+    recent_used_by_agent_session: Arc<RwLock<HashMap<String, Vec<String>>>>,
     pending_calls: Arc<Mutex<HashMap<String, PendingCall>>>,
     provider_sessions: Arc<RwLock<HashMap<String, Arc<dyn crate::provider::bridge::BridgeSession + Send + Sync>>>>,
     #[allow(dead_code)]
@@ -328,6 +333,7 @@ impl BridgeServer {
             tool_schemas: Arc::new(RwLock::new(HashMap::new())),
             parked_runs: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            recent_used_by_agent_session: Arc::new(RwLock::new(HashMap::new())),
             pending_calls: Arc::new(Mutex::new(HashMap::new())),
             provider_sessions: Arc::new(RwLock::new(HashMap::new())),
             cleanup_interval: Duration::from_secs(600),
@@ -431,19 +437,36 @@ impl BridgeServer {
     // (Reconciled) ParkedSessionStore removed: use Run linkage (PR-S1) + pending_calls/provider_sessions (S2/P0-1b).
 
     pub async fn create_session(&self, tools: Vec<ToolSchema>, run_id: Option<String>) -> (String, String) {
-        self.create_session_with_catalog(tools.clone(), tools, run_id).await
+        self.create_session_with_catalog(tools.clone(), tools, run_id, None).await
     }
 
-    pub async fn create_session_with_catalog(&self, tools: Vec<ToolSchema>, full_catalog: Vec<ToolSchema>, run_id: Option<String>) -> (String, String) {
+    pub async fn create_session_with_catalog(
+        &self,
+        tools: Vec<ToolSchema>,
+        full_catalog: Vec<ToolSchema>,
+        run_id: Option<String>,
+        agent_session_id: Option<String>,
+    ) -> (String, String) {
         let session_id = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string().replace("-", "");
+        let recent_used = if let Some(ref sid) = agent_session_id {
+            self.recent_used_by_agent_session
+                .read()
+                .await
+                .get(sid)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let session = BridgeSession {
             session_id: session_id.clone(),
             token: token.clone(),
             run_id,
             tools,
             full_catalog,
-            recent_used: Vec::new(),
+            recent_used,
+            agent_session_id,
             created_at: std::time::Instant::now(),
             isolation_active: true,
         };
@@ -452,15 +475,40 @@ impl BridgeServer {
     }
 
     pub async fn record_tool_use(&self, session_id: &str, tool_name: &str) {
-        let mut sessions = self.sessions.write().await;
-        if let Some(s) = sessions.get_mut(session_id) {
-            s.recent_used.retain(|n| n != tool_name);
-            s.recent_used.push(tool_name.to_string());
-            if s.recent_used.len() > 64 {
-                let drop_n = s.recent_used.len() - 64;
-                s.recent_used.drain(0..drop_n);
+        let mut agent_session_id: Option<String> = None;
+        let mut updated_recent: Option<Vec<String>> = None;
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(s) = sessions.get_mut(session_id) {
+                s.recent_used.retain(|n| n != tool_name);
+                s.recent_used.push(tool_name.to_string());
+                if s.recent_used.len() > 64 {
+                    let drop_n = s.recent_used.len() - 64;
+                    s.recent_used.drain(0..drop_n);
+                }
+                agent_session_id = s.agent_session_id.clone();
+                updated_recent = Some(s.recent_used.clone());
             }
         }
+        if let (Some(sid), Some(recent)) = (agent_session_id, updated_recent) {
+            let mut map = self.recent_used_by_agent_session.write().await;
+            map.insert(sid, recent);
+            if map.len() > 2000 {
+                // cheap cap: drop an arbitrary oldest-looking entry by first key
+                if let Some(k) = map.keys().next().cloned() {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+
+    pub async fn get_recent_used_for_agent_session(&self, agent_session_id: &str) -> Vec<String> {
+        self.recent_used_by_agent_session
+            .read()
+            .await
+            .get(agent_session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub async fn search_session_tools(&self, session_id: &str, query: &str, limit: usize) -> Vec<serde_json::Value> {

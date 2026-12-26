@@ -2332,23 +2332,39 @@ impl BridgeCliProvider {
         &self,
         tools: Vec<crate::bridge::ToolSchema>,
     ) -> Option<(String, String)> {
-        self.register_session_with_catalog(tools.clone(), tools).await
+        self.register_session_with_catalog(tools.clone(), tools, None).await
     }
 
     pub async fn register_session_with_catalog(
         &self,
         tools: Vec<crate::bridge::ToolSchema>,
         full_catalog: Vec<crate::bridge::ToolSchema>,
+        agent_session_id: Option<String>,
     ) -> Option<(String, String)> {
         match &self.bridge {
             Some(bridge) => {
                 let n_tools = tools.len();
                 let n_catalog = full_catalog.len();
-                let (id, token) = bridge.create_session_with_catalog(tools, full_catalog, None).await;
-                tracing::info!(event = "bridge.tools_list", session = %id, n_tools = n_tools, n_catalog = n_catalog, provider = %self.id);
+                let (id, token) = bridge
+                    .create_session_with_catalog(tools, full_catalog, None, agent_session_id)
+                    .await;
+                tracing::info!(
+                    event = "bridge.tools_list",
+                    session = %id,
+                    n_tools = n_tools,
+                    n_catalog = n_catalog,
+                    provider = %self.id
+                );
                 Some((id, token))
             }
             None => None,
+        }
+    }
+
+    pub async fn recent_used_for_agent_session(&self, agent_session_id: &str) -> Vec<String> {
+        match &self.bridge {
+            Some(bridge) => bridge.get_recent_used_for_agent_session(agent_session_id).await,
+            None => Vec::new(),
         }
     }
 
@@ -2872,7 +2888,8 @@ impl CliProvider for BridgeCliProvider {
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
             let hint_text = request.messages.iter().rev().find(|m| m.role == crate::types::MessageRole::User).map(|m| format!("{:?}", m.content)).unwrap_or_default();
             let full_catalog_for_session = tool_schemas.clone();
-            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes, &[], &hint_text);
+            let recent_used = self.recent_used_for_agent_session(&session_id).await;
+            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes, &recent_used, &hint_text);
             let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas_for_bridge: Vec<_> = if tool_schemas.len() > max_inject {
                 let truncated = tool_schemas[..max_inject].to_vec();
@@ -2903,7 +2920,14 @@ impl CliProvider for BridgeCliProvider {
             };
             // Register truncated list for shim exposure, but keep full catalog for
             // dynamic search/call (so tools beyond cap are still discoverable/callable).
-            let (mcp_session_id, session_token) = match self.register_session_with_catalog(tool_schemas_for_bridge.clone(), full_catalog_for_session.clone()).await {
+            let (mcp_session_id, session_token) = match self
+                .register_session_with_catalog(
+                    tool_schemas_for_bridge.clone(),
+                    full_catalog_for_session.clone(),
+                    Some(session_id.clone()),
+                )
+                .await
+            {
                 Some((id, token)) => (Some(id), Some(token)),
                 None => (None, None),
             };
@@ -3294,7 +3318,8 @@ impl CliProvider for BridgeCliProvider {
             let before_names = Self::tool_names_preview(&tool_schemas, 20);
             let hint_text = request.messages.iter().rev().find(|m| m.role == crate::types::MessageRole::User).map(|m| format!("{:?}", m.content)).unwrap_or_default();
             let full_catalog_for_session = tool_schemas.clone();
-            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes, &[], &hint_text);
+            let recent_used = self.recent_used_for_agent_session(&session_id).await;
+            let tool_schemas = Self::prioritize_tool_schemas(tool_schemas, &self.limits.priority_tool_prefixes, &recent_used, &hint_text);
             let after_priority_names = Self::tool_names_preview(&tool_schemas, 20);
             let tool_schemas_for_bridge: Vec<_> = if tool_schemas.len() > max_inject {
                 let truncated = tool_schemas[..max_inject].to_vec();
@@ -3325,7 +3350,14 @@ impl CliProvider for BridgeCliProvider {
             };
             // Register truncated list for shim exposure, but keep full catalog for
             // dynamic search/call (so tools beyond cap are still discoverable/callable).
-            let (mcp_session_id, session_token) = match self.register_session_with_catalog(tool_schemas_for_bridge.clone(), full_catalog_for_session.clone()).await {
+            let (mcp_session_id, session_token) = match self
+                .register_session_with_catalog(
+                    tool_schemas_for_bridge.clone(),
+                    full_catalog_for_session.clone(),
+                    Some(session_id.clone()),
+                )
+                .await
+            {
                 Some((id, token)) => (Some(id), Some(token)),
                 None => (None, None),
             };
